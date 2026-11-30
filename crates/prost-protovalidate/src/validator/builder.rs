@@ -200,8 +200,12 @@ impl Builder {
         };
 
         if let Some(ref rules) = msg_rules {
-            if let Err(err) = Self::process_message_expressions(desc.full_name(), rules, &mut state)
-            {
+            if let Err(err) = Self::process_message_expressions(
+                desc.full_name(),
+                desc.parent_pool(),
+                rules,
+                &mut state,
+            ) {
                 state.set_err(err);
                 return state;
             }
@@ -219,6 +223,7 @@ impl Builder {
     #[cfg(feature = "cel")]
     fn process_message_expressions(
         _full_name: &str,
+        pool: &prost_reflect::DescriptorPool,
         msg_rules: &MessageRules,
         state: &mut MessageEvalState,
     ) -> Result<(), CompilationError> {
@@ -228,6 +233,7 @@ impl Builder {
             "cel",
             CelViolationMode::MessageExpression,
             CelViolationMode::MessageRule,
+            pool,
         )?;
         if !programs.is_empty() {
             state.append(Box::new(CelMessageEval { programs }));
@@ -238,6 +244,7 @@ impl Builder {
     #[cfg(not(feature = "cel"))]
     fn process_message_expressions(
         full_name: &str,
+        _pool: &prost_reflect::DescriptorPool,
         msg_rules: &MessageRules,
         _state: &mut MessageEvalState,
     ) -> Result<(), CompilationError> {
@@ -490,7 +497,12 @@ impl Builder {
         validate_rule_type_matches_field(fdesc, field_rules, nested)?;
         validate_repeated_unique_rule_type(fdesc, field_rules, nested)?;
         Self::process_ignore_empty(fdesc, ignore, val_eval, nested);
-        Self::process_field_expressions(fdesc.full_name(), field_rules, val_eval)?;
+        Self::process_field_expressions(
+            fdesc.full_name(),
+            fdesc.parent_pool(),
+            field_rules,
+            val_eval,
+        )?;
         self.process_embedded_message(fdesc, val_eval, cache, nested)?;
         self.process_wrapper_rules(
             fdesc,
@@ -538,6 +550,7 @@ impl Builder {
     #[cfg(feature = "cel")]
     fn process_field_expressions(
         _full_name: &str,
+        pool: &prost_reflect::DescriptorPool,
         field_rules: &FieldRules,
         val_eval: &mut ValueEval,
     ) -> Result<(), CompilationError> {
@@ -547,6 +560,7 @@ impl Builder {
             "cel",
             CelViolationMode::Field,
             CelViolationMode::Field,
+            pool,
         )?;
         if !programs.is_empty() {
             val_eval.push_rule(Box::new(CelFieldEval { programs }));
@@ -557,6 +571,7 @@ impl Builder {
     #[cfg(not(feature = "cel"))]
     fn process_field_expressions(
         full_name: &str,
+        _pool: &prost_reflect::DescriptorPool,
         field_rules: &FieldRules,
         _val_eval: &mut ValueEval,
     ) -> Result<(), CompilationError> {
@@ -1346,6 +1361,10 @@ fn compile_predefined_rule_programs(
         let rules_presence_paths = super::evaluator::cel::collect_has_paths(&program, "rules");
         let rule_presence_paths = super::evaluator::cel::collect_has_paths(&program, "rule");
         let references_now = super::evaluator::cel::program_references_ident(&program, "now");
+        let enum_roots = super::evaluator::cel::collect_enum_roots(
+            &program,
+            rules_message.descriptor().parent_pool(),
+        );
         programs.push(CelRuleProgram {
             rule_id: rule.id.clone().unwrap_or_else(|| expr.clone()),
             message: rule.message.clone(),
@@ -1360,6 +1379,7 @@ fn compile_predefined_rule_programs(
             rules_presence_paths,
             rule_presence_paths,
             references_now,
+            enum_roots,
         });
     }
     Ok(programs)
