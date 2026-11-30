@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-use cel::common::ast::{EntryExpr, Expr, IdedExpr, operators};
+use cel::common::ast::{EntryExpr, Expr, IdedEntryExpr, IdedExpr, operators};
 use cel::extractors::{Arguments, This};
 use cel::objects::Key as CelKey;
 use cel::{
     Context, ExecutionError as CelExecutionError, FunctionContext, Program, Value as CelValue,
 };
 use chrono::{FixedOffset, Utc};
-use prost_reflect::{DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage,
+};
 use prost_types::Timestamp;
 
 use crate::config::ValidationConfig;
@@ -147,6 +149,153 @@ fn expr_references_ident(ided: &IdedExpr, name: &str) -> bool {
     }
 }
 
+/// A root binding that makes qualified enum value names, such as
+/// `pkg.v1.Format.ZALANDO`, resolve to their numbers. `cel` parses such a name
+/// as field selections on the identifier `pkg`, so binding `pkg` to nested maps
+/// that end in the number lets the selection chain evaluate.
+pub(crate) type EnumRoots = Vec<(String, CelValue)>;
+
+/// Variables the evaluator binds itself; an enum root never replaces them.
+const RESERVED_BINDINGS: [&str; 4] = ["this", "rules", "rule", "now"];
+
+/// Collects the qualified enum value names `program` references and builds a
+/// root binding for each top-level segment. Names `pool` can't resolve to an
+/// enum value are left alone, so they still fail as undeclared references.
+pub(crate) fn collect_enum_roots(program: &Program, pool: &DescriptorPool) -> EnumRoots {
+    let mut names = Vec::new();
+    collect_qualified_names(program.expression(), &mut names);
+
+    let mut roots: HashMap<String, EnumNode> = HashMap::new();
+    for path in names {
+        let Some(number) = resolve_enum_value(&path, pool) else {
+            continue;
+        };
+        if RESERVED_BINDINGS.contains(&path[0].as_str()) {
+            continue;
+        }
+        insert_enum_path(&mut roots, &path, number);
+    }
+    roots
+        .into_iter()
+        .map(|(name, node)| (name, node.into_cel()))
+        .collect()
+}
+
+enum EnumNode {
+    Number(i64),
+    Branch(HashMap<String, EnumNode>),
+}
+
+impl EnumNode {
+    fn into_cel(self) -> CelValue {
+        match self {
+            Self::Number(number) => CelValue::Int(number),
+            Self::Branch(children) => children
+                .into_iter()
+                .map(|(name, child)| (name, child.into_cel()))
+                .collect::<HashMap<String, CelValue>>()
+                .into(),
+        }
+    }
+}
+
+fn insert_enum_path(roots: &mut HashMap<String, EnumNode>, path: &[String], number: i64) {
+    let Some((last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut level = roots;
+    for segment in parents {
+        let node = level
+            .entry(segment.clone())
+            .or_insert_with(|| EnumNode::Branch(HashMap::new()));
+        let EnumNode::Branch(children) = node else {
+            // A prefix of this name is itself an enum value; keep the first.
+            return;
+        };
+        level = children;
+    }
+    level
+        .entry(last.clone())
+        .or_insert(EnumNode::Number(number));
+}
+
+/// Looks up `pkg.Enum.VALUE` (or a nested enum) as an enum value.
+fn resolve_enum_value(path: &[String], pool: &DescriptorPool) -> Option<i64> {
+    let (value_name, enum_path) = path.split_last()?;
+    if enum_path.is_empty() {
+        return None;
+    }
+    let enum_desc = pool.get_enum_by_name(&enum_path.join("."))?;
+    let value = enum_desc.get_value_by_name(value_name)?;
+    Some(i64::from(value.number()))
+}
+
+/// Pushes every maximal `ident.a.b...` selection chain in the expression.
+fn collect_qualified_names(ided: &IdedExpr, out: &mut Vec<Vec<String>>) {
+    if let Some(path) = dotted_path(ided) {
+        if path.len() > 1 {
+            out.push(path);
+        }
+        return;
+    }
+    match &ided.expr {
+        Expr::Select(s) => collect_qualified_names(&s.operand, out),
+        Expr::Call(c) => {
+            if let Some(target) = &c.target {
+                collect_qualified_names(target, out);
+            }
+            for arg in &c.args {
+                collect_qualified_names(arg, out);
+            }
+        }
+        Expr::Comprehension(c) => {
+            for part in [
+                &c.iter_range,
+                &c.accu_init,
+                &c.loop_cond,
+                &c.loop_step,
+                &c.result,
+            ] {
+                collect_qualified_names(part, out);
+            }
+        }
+        Expr::List(l) => {
+            for el in &l.elements {
+                collect_qualified_names(el, out);
+            }
+        }
+        Expr::Map(m) => collect_entry_names(&m.entries, out),
+        Expr::Struct(s) => collect_entry_names(&s.entries, out),
+        Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => {}
+    }
+}
+
+fn collect_entry_names(entries: &[IdedEntryExpr], out: &mut Vec<Vec<String>>) {
+    for entry in entries {
+        match &entry.expr {
+            EntryExpr::MapEntry(me) => {
+                collect_qualified_names(&me.key, out);
+                collect_qualified_names(&me.value, out);
+            }
+            EntryExpr::StructField(sf) => collect_qualified_names(&sf.value, out),
+        }
+    }
+}
+
+/// `a.b.c` as `["a", "b", "c"]`, or `None` if the chain doesn't start at an
+/// identifier or contains a `has()` test.
+fn dotted_path(ided: &IdedExpr) -> Option<Vec<String>> {
+    match &ided.expr {
+        Expr::Ident(name) => Some(vec![name.clone()]),
+        Expr::Select(s) if !s.test => {
+            let mut path = dotted_path(&s.operand)?;
+            path.push(s.field.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
 /// Climbs a chain of non-test `Select`s starting at `operand` until it hits
 /// an `Ident` matching `target_binding`, building the dotted path from root to
 /// `leaf`. Index operations (`x[i]`, `x[?i]`) are stepped over without adding
@@ -222,6 +371,8 @@ pub(crate) struct CelRuleProgram {
     /// associated CEL context binding — saving one `SystemTime::now()`
     /// syscall per evaluation under the default configuration.
     pub references_now: bool,
+    /// Root bindings for the qualified enum value names the program uses.
+    pub enum_roots: EnumRoots,
 }
 
 impl CelRuleProgram {
@@ -252,6 +403,9 @@ impl CelRuleProgram {
         // context, so the ~40 builtin and custom function registrations are
         // paid once per process instead of once per program execution.
         let mut ctx = BASE_CONTEXT.new_inner_scope();
+        for (name, value) in &self.enum_roots {
+            ctx.add_variable_from_value(name.clone(), value.clone());
+        }
         ctx.add_variable_from_value("this", this);
 
         if self.references_now {
@@ -762,6 +916,7 @@ pub(crate) fn compile_programs(
     path_prefix: &str,
     simple_mode: CelViolationMode,
     rule_mode: CelViolationMode,
+    pool: &DescriptorPool,
 ) -> Result<Vec<CelRuleProgram>, CompilationError> {
     let mut out = Vec::with_capacity(simple_exprs.len() + rules.len());
 
@@ -773,6 +928,7 @@ pub(crate) fn compile_programs(
         let rules_presence_paths = collect_has_paths(&program, "rules");
         let rule_presence_paths = collect_has_paths(&program, "rule");
         let references_now = program_references_ident(&program, "now");
+        let enum_roots = collect_enum_roots(&program, pool);
         out.push(CelRuleProgram {
             rule_id: expr.clone(),
             message: None,
@@ -787,6 +943,7 @@ pub(crate) fn compile_programs(
             rules_presence_paths,
             rule_presence_paths,
             references_now,
+            enum_roots,
         });
     }
 
@@ -802,6 +959,7 @@ pub(crate) fn compile_programs(
         let rules_presence_paths = collect_has_paths(&program, "rules");
         let rule_presence_paths = collect_has_paths(&program, "rule");
         let references_now = program_references_ident(&program, "now");
+        let enum_roots = collect_enum_roots(&program, pool);
 
         out.push(CelRuleProgram {
             rule_id: rule.id.clone().unwrap_or_else(|| expr.clone()),
@@ -817,6 +975,7 @@ pub(crate) fn compile_programs(
             rules_presence_paths,
             rule_presence_paths,
             references_now,
+            enum_roots,
         });
     }
 
@@ -1222,6 +1381,7 @@ mod tests {
             "cel",
             CelViolationMode::Field,
             CelViolationMode::Field,
+            &DescriptorPool::new(),
         )
         .expect("empty compile should succeed");
         assert!(empty.is_empty());
@@ -1244,6 +1404,7 @@ mod tests {
             "cel",
             CelViolationMode::Field,
             CelViolationMode::Field,
+            &DescriptorPool::new(),
         )
         .expect("valid CEL rules compile");
         assert_eq!(compiled.len(), 2);
@@ -1259,7 +1420,8 @@ mod tests {
                 &bad_syntax,
                 "cel",
                 CelViolationMode::Field,
-                CelViolationMode::Field
+                CelViolationMode::Field,
+                &DescriptorPool::new()
             )
             .is_err()
         );
@@ -1275,7 +1437,8 @@ mod tests {
                 &missing_expression,
                 "cel",
                 CelViolationMode::Field,
-                CelViolationMode::Field
+                CelViolationMode::Field,
+                &DescriptorPool::new()
             )
             .is_err()
         );
@@ -1299,6 +1462,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_roots: Vec::new(),
         };
         let string_program = CelRuleProgram {
             rule_id: "bar".to_string(),
@@ -1314,6 +1478,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_roots: Vec::new(),
         };
 
         let bool_violation = bool_program
@@ -1344,6 +1509,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_roots: Vec::new(),
         };
         assert!(matches!(
             invalid_type_program.evaluate_value_with_this(&prost_reflect::Value::Bool(false), &cfg),

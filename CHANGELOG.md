@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **CEL rules that name enum values.** A rule such as `this.format != pkg.v1.Format.ZALANDO` failed with `Undeclared reference to 'pkg'`, because `cel` reads a qualified name as field selections on its first segment. Rules now collect the qualified names they reference at compile time, resolve the ones that are enum values through the message's descriptor pool, and bind each root segment as nested maps that end in the value's number, so the name evaluates as the CEL spec and protovalidate-go define. Works for message, field, and predefined rules, with no `cel` upgrade. Names that aren't enum values still fail as undeclared, and `this`, `rule`, `rules`, and `now` always win over an enum root. Rules that name no enum value are unchanged. ([#15](https://github.com/zs-dima/prost-protovalidate/issues/15))
+
 ## [0.6.1] - 2026-11-07
 
 ### Fixed
