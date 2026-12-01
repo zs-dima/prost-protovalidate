@@ -187,7 +187,7 @@ fn extract_select_path(
 pub(crate) enum CelViolationMode {
     /// Standard field-level: include message and rule path.
     Field,
-    /// Message-level `cel` rules: only emit `constraint_id` (no message, no rule path).
+    /// Message-level `cel` rules: emit `constraint_id` and the rule's message, no rule path.
     MessageRule,
     /// Message-level `cel_expression`: emit `constraint_id` and computed message, no rule path.
     MessageExpression,
@@ -277,9 +277,12 @@ impl CelRuleProgram {
         match value {
             CelValue::Bool(true) => Ok(None),
             CelValue::Bool(false) => match self.violation_mode {
-                CelViolationMode::MessageRule => Ok(Some(
-                    Violation::new("", self.rule_id.clone(), "").without_rule_path(),
-                )),
+                CelViolationMode::MessageRule => {
+                    let message = self.message.clone().unwrap_or_default();
+                    Ok(Some(
+                        Violation::new("", self.rule_id.clone(), message).without_rule_path(),
+                    ))
+                }
                 CelViolationMode::MessageExpression => {
                     let message = format!("\"{}\" returned false", self.rule_id);
                     Ok(Some(
@@ -302,12 +305,9 @@ impl CelRuleProgram {
                     Ok(None)
                 } else {
                     match self.violation_mode {
-                        CelViolationMode::MessageRule => Ok(Some(
-                            Violation::new("", self.rule_id.clone(), "").without_rule_path(),
-                        )),
-                        CelViolationMode::MessageExpression => Ok(Some(
-                            Violation::new("", self.rule_id.clone(), msg).without_rule_path(),
-                        )),
+                        CelViolationMode::MessageRule | CelViolationMode::MessageExpression => Ok(
+                            Some(Violation::new("", self.rule_id.clone(), msg).without_rule_path()),
+                        ),
                         CelViolationMode::Field => {
                             let message = self.message.clone().unwrap_or(msg);
                             Ok(Some(
@@ -1380,6 +1380,41 @@ mod tests {
             panic!("expected validation error");
         };
         assert_eq!(fail_fast.len(), 1);
+    }
+
+    #[test]
+    fn message_rule_violation_keeps_rule_message() {
+        let cfg = ValidationConfig::default();
+        let msg =
+            DynamicMessage::new(prost_protovalidate_types::FieldRules::default().descriptor());
+        let program = |expr: &str, message: Option<&str>| CelRuleProgram {
+            rule_id: "foo".to_string(),
+            message: message.map(str::to_string),
+            rule_path: "cel[0]".to_string(),
+            program: Program::compile(expr).expect("program should compile"),
+            rules_message: None,
+            rule_descriptor: None,
+            rule_value: None,
+            extension_element: None,
+            violation_mode: CelViolationMode::MessageRule,
+            this_presence_paths: no_presence(),
+            rules_presence_paths: no_presence(),
+            rule_presence_paths: no_presence(),
+            references_now: false,
+        };
+        let message_of = |program: CelRuleProgram| {
+            let violation = program
+                .evaluate_message_with_this(&msg, &cfg)
+                .expect("rule should evaluate")
+                .expect("rule should produce violation");
+            assert_eq!(violation.rule_id(), "foo");
+            violation.message().to_string()
+        };
+
+        assert_eq!(message_of(program("false", Some("fizz"))), "fizz");
+        assert_eq!(message_of(program("'buzz'", Some("fizz"))), "buzz");
+        assert_eq!(message_of(program("'buzz'", None)), "buzz");
+        assert_eq!(message_of(program("false", None)), "");
     }
 
     // ---- cel_int unit tests ----
