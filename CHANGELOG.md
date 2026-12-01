@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Message of message-level CEL rules.** A rule declared with `option (buf.validate.message).cel` and a `message` gave a violation with an empty message. The violation now carries the rule's `message`, like field-level rules and protovalidate-go. A rule that returns a non-empty string now uses that string as the message, also like protovalidate-go.
+
 ## [0.6.1] - 2026-11-07
 
 ### Fixed
