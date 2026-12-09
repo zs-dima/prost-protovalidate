@@ -1,9 +1,14 @@
+#[cfg(feature = "cel")]
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use prost_reflect::{
     DynamicMessage, FieldDescriptor, MessageDescriptor, OneofDescriptor, ReflectMessage,
 };
 use prost_types::Timestamp;
+
+#[cfg(feature = "cel")]
+use crate::validator::{CelContext, DEFAULT_ITERATION_LIMIT, cel_context};
 
 /// Options for configuring the `Validator` at construction time.
 #[non_exhaustive]
@@ -30,6 +35,15 @@ pub enum ValidatorOption {
     /// compilation error. Useful when working with newer constraint protos
     /// that contain fields not yet recognized by this library.
     AllowUnknownFields,
+
+    /// Cap on the comprehension iterations (`all`, `exists`, `map`,
+    /// `filter`, ...) one CEL rule evaluation may perform, nested
+    /// comprehensions included. Defaults to 1 000 000; `None` removes the cap.
+    /// A rule that exceeds it fails validation with `Error::LimitExceeded`.
+    /// The cap counts iterations, not the work inside one: `x in list` is
+    /// one iteration whatever the length of the list.
+    #[cfg(feature = "cel")]
+    CelIterationLimit(Option<NonZeroU64>),
 }
 
 /// Options for configuring a single `Validator::validate_with` call.
@@ -73,15 +87,18 @@ impl Filter for NopFilter {
 }
 
 /// Runtime configuration passed to evaluators during validation.
+#[derive(Clone)]
 pub(crate) struct ValidationConfig {
     pub fail_fast: bool,
     pub filter: Arc<dyn Filter>,
     pub now_fn: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// The context CEL rules are evaluated in; it carries the iteration limit.
+    #[cfg(feature = "cel")]
+    pub cel_context: Arc<CelContext>,
 }
 
 /// Default timestamp factory using `SystemTime::now()`.
 ///
-/// Shared by `ValidationConfig::default()` and `Validator::with_options()`.
 /// Delegates to [`crate::time::now_systemtime`] so the runtime default and
 /// the compile-time `Validate` path read time through the same code path.
 pub(crate) fn default_now_fn() -> Arc<dyn Fn() -> Timestamp + Send + Sync> {
@@ -94,6 +111,8 @@ impl Default for ValidationConfig {
             fail_fast: false,
             filter: Arc::new(NopFilter),
             now_fn: default_now_fn(),
+            #[cfg(feature = "cel")]
+            cel_context: cel_context(DEFAULT_ITERATION_LIMIT),
         }
     }
 }

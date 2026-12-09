@@ -31,7 +31,12 @@ impl MessageEvaluator for OneofEval {
 
         if !any_set {
             return Err(ValidationError::single(
-                Violation::new(self.descriptor.name(), "required", "").without_rule_path(),
+                Violation::new(
+                    self.descriptor.name(),
+                    "required",
+                    prost_protovalidate_types::rules_meta::oneof::REQUIRED_MESSAGE,
+                )
+                .without_rule_path(),
             )
             .into());
         }

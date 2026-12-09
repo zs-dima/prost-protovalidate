@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-09
+
+### Added
+
+- CEL rules are checked when compiled, predefined rules included. Selecting a field the message does not define (`this.b`) and calling a member function on a scalar that no overload accepts (`this.count.startsWith('x')` on an `int32`) are a `CompilationError`. Only operands of a known type are checked: `dyn()`, lists, maps, well-known types and comprehension variables are not.
+- CEL strings extension, as in protovalidate-go: `charAt`, `indexOf`, `lastIndexOf`, `join`, `lowerAscii`, `upperAscii`, `replace`, `split`, `substring`, `trim`, `reverse`, `strings.quote`.
+- `ValidatorOption::CelIterationLimit(Option<NonZeroU64>)`: the comprehension iterations one CEL rule evaluation may perform. `None` removes the limit.
+- `Error::LimitExceeded(LimitExceededError)`, returned when a rule exceeds that limit. The `tonic` feature maps it to `Code::InvalidArgument`.
+- `make conformance-count`: runs the suite and fails unless the harness report and both READMEs state `CONFORMANCE_PASSED` of `CONFORMANCE_TOTAL` cases. CI runs it instead of `make conformance`.
+- Tests against the vendored schema: `upstream_messages` requires every rule id to be violated by a sweep vector with a message that fits the schema's template, and `rule_coverage` requires every rule field to be set in `parity.proto`.
+- Tests for the v1.3.0 corpus additions on the prost- and buffa-generated validators.
+- `rules_meta` functions that render their arguments: `numeric::render` / `in_message` / `not_in_message`, `bytes::in_message` / `not_in_message`, `timestamp::fmt` / `const_message` / `within_message`, `field_mask::const_message` / `in_message` / `not_in_message`, `string::well_known_message` / `well_known_empty_message` / `well_known_has_empty_rule`, and the constants `string::HEADER_*_MESSAGE`, `bytes::UUID_EMPTY_MESSAGE`, `oneof::REQUIRED_MESSAGE`.
+- `prost-protovalidate-types`: `has_undefined_rule_data` and `OneofConstraintsDynExt`.
+
+### Changed
+
+- BREAKING: violation message text follows protovalidate v1.3.0 (`value must be greater than 5` is now `must be greater than 5`). Rule ids and field paths are unchanged. Code that compares message text must be updated:
+  - `in` / `not_in` list their values in schema order (`must be in list [2, 3]`);
+  - `bytes` values are lowercase hex (`must be 0099`);
+  - `timestamp` bounds are RFC 3339, and `within` shows its duration;
+  - infinite `float` / `double` values read `Infinity` / `-Infinity`;
+  - `repeated`, `map` and `field_mask` rules use the upstream wording;
+  - well-known string formats, HTTP header rules and `bytes.uuid` on an empty value carry a message;
+  - a required oneof reports `exactly one field is required in oneof`;
+  - a CEL rule without `message` reports `"<expression>" returned false`.
+
+  A `float` rule value keeps its shortest form (`0.1`). CEL-based implementations widen it to `double` and print `0.10000000149011612`.
+- BREAKING: CEL rules run on `cel` 0.16.1 (was 0.13.0), which follows the CEL specification:
+  - `size()` of a string counts code points, not bytes;
+  - `contains` exists for strings and bytes only; use `x in list` for lists and maps;
+  - `-x` for the minimum `int64`, `int(NaN)`, a duration literal out of range and `string()` of bytes that are not UTF-8 are runtime errors;
+  - `format` supports `%e`, `%x`, `%X`, `%b`, `%o` and a precision (`%.2f`), `%d` no longer truncates a double, and an unknown clause is a runtime error.
+- BREAKING: the protovalidate CEL functions are member functions only, as upstream declares them: `this.isNan()`, not `isNan(this)`. This applies to `isNan`, `isInf`, `isHostname`, `isEmail`, `isIp`, `isIpPrefix`, `isUri`, `isUriRef` and `isHostAndPort`.
+- BREAKING: one CEL rule evaluation is limited to 1 000 000 comprehension iterations, nested ones included. Beyond that, validation fails with `Error::LimitExceeded`. The limit counts iterations, not time: a function called in a comprehension is one iteration whatever it scans (`this.all(x, x in this)` over 40 000 elements took 5.6 s, 2026-12-09).
+- BREAKING: a CEL rule with a type error listed under Added is a `CompilationError`. Before, `this.nope == 1` was a `RuntimeError`, while `has(this.nope)` and an operand skipped by `&&` / `||` raised no error.
+- BREAKING: rule data the vendored schema does not define is a `CompilationError`: unknown fields in `(buf.validate.message)` and `(buf.validate.oneof)` options, a field of a newer `validate.proto`, an enum number without a value. Before, only unknown fields in `(buf.validate.field)` were reported. `ValidatorOption::AllowUnknownFields` accepts all of it.
+- BREAKING: each `float` / `double` rule is evaluated on its own, as in the schema. NaN violates every range rule with that rule's message, and `finite` no longer suppresses the other rules.
+- BREAKING: combined range bounds are ordered as the schema orders them. Equal bounds select the inclusive rule for every pair of sides: `{ gt: 5, lt: 5 }` is `gt_lt` and rejects every value (it was `gt_lt_exclusive`, which rejected only 5). A NaN bound beside another bound applies no range rule; `rules_meta::numeric::range_rule` returns `None` for it.
+- BREAKING: `Violation::new_constraint` is removed. Use `Violation::new` and `Violation::set_rule_path`. Code generated by `prost-protovalidate-build` 0.6 must be regenerated.
+- BREAKING (`prost-protovalidate-types`): `rules_meta` items that cannot render their arguments are removed: `numeric::IN_MESSAGE` / `NOT_IN_MESSAGE` / `nan_range_rule`, `bytes::IN_MESSAGE` / `NOT_IN_MESSAGE`, `timestamp::CONST_MESSAGE` / `WITHIN_MESSAGE` / `range_message`, `field_mask::CONST_MESSAGE` / `IN_MESSAGE` / `NOT_IN_MESSAGE`. Use the functions listed under Added.
+- Conformance: 2886/2886 cases of the v1.3.0 corpus pass with `--strict_message --strict_error` and no expected failures. The previous gate compared rule ids and paths only.
+- `validate.proto` is synced to protovalidate v1.3.0 (from v1.2.2). Upstream added no rules, fields or rule ids. The harness requires Go 1.26.
+- `harness.proto` is an upstream copy. `make sync-schema` vendors it with `validate.proto`, and `make sync-schema-check` fails on drift in either file.
+- Conformance binaries are installed into `target/bin`, and the harness runs with `--timeout 60s`.
+- Dependencies: `cel` 0.16.1 with its `regex` and `chrono` features only; `syn` 3 and `prettyplease` 0.3 in `prost-protovalidate-build`; `buffa` 0.9.2 in the test crates; `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659). MSRV stays 1.86.
+- `cargo deny` ignores RUSTSEC-2026-0543 (`chrono`) and RUSTSEC-2026-0555 (`chrono-tz`). Both are "unmaintained" notices, and the `cel` crate's time values are chrono types.
+- The publish workflow requires a dated changelog heading for the tag.
+- Manifests: `homepage` and the workspace-level `documentation` are removed. Cargo reports both as redundant.
+
+### Fixed
+
+- Message-level `cel` rules reported an empty message.
+- Generated validators accepted `string.host_and_port` values without a port.
+- Both engines rejected an empty string under `string.uri_ref`. The schema defines no such rule.
+- The generator skipped rules it does not know. Such a message now goes to the runtime validator, which reports them (a build error under `fail_on_runtime_only(true)`).
+- The generator panicked on an infinite or NaN `float` / `double` rule value (`double.lt = inf`).
+- An empty value under `bytes.ip`, `bytes.ipv4` or `bytes.ipv6` reported the rule path `bytes.ip_empty`. It is `bytes.ip`, as for `bytes.uuid`.
+- A negative `google.protobuf.Duration` reached CEL rules with a wrong value: -1.5 s arrived as -0.5 s.
+- Message text in three edge cases now matches the Go implementation: a control character in the expression of `"<expression>" returned false` (`\x01`), a duration whose nanoseconds a `double` cannot hold, and invalid UTF-8 in a `bytes` list.
+- CEL `contains` on bytes panicked on an empty argument.
+- `prost-protovalidate-build` was published without the license files.
+- `make conformance-harness` under a POSIX shell on Windows installed the harness into the default `GOBIN`.
+
 ## [0.6.1] - 2026-11-07
 
 ### Fixed
@@ -253,7 +316,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Per-call validation options (`FailFast`, `Filter`, `NowFn`).
 - Validator construction options (`DisableLazy`, `AdditionalDescriptorSetBytes`, `MessageDescriptors`).
 
-[Unreleased]: https://github.com/zs-dima/prost-protovalidate/compare/v0.6.1...HEAD
+[Unreleased]: https://github.com/zs-dima/prost-protovalidate/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/zs-dima/prost-protovalidate/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/zs-dima/prost-protovalidate/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/zs-dima/prost-protovalidate/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/zs-dima/prost-protovalidate/compare/v0.4.3...v0.5.0

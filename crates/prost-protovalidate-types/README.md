@@ -27,9 +27,12 @@ Use `prost-protovalidate-types` when you only need the generated types or descri
 
 ## Compatibility
 
-| prost-protovalidate-types | prost | prost-reflect | MSRV |
-| ------------------------- | ----- | ------------- | ---- |
-| 0.4.x                     | 0.14  | 0.16          | 1.86 |
+| prost-protovalidate-types | protovalidate | prost | prost-reflect | MSRV |
+| ------------------------- | ------------- | ----- | ------------- | ---- |
+| 0.7.x                     | v1.3.0        | 0.14  | 0.16          | 1.86 |
+| 0.6.x                     | v1.2.2        | 0.14  | 0.16          | 1.86 |
+| 0.5.x                     | v1.1.1        | 0.14  | 0.16          | 1.86 |
+| 0.4.x                     | v1.1.1        | 0.14  | 0.16          | 1.86 |
 
 ## License
 

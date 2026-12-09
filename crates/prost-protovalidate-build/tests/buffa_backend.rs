@@ -10,27 +10,18 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost_protovalidate_build::{Backend, Builder};
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
-}
 
 fn builder_from_proto(
     file_name: &str,
     proto_source: &str,
-) -> Result<(Builder, PathBuf), Box<dyn std::error::Error>> {
-    let temp_root = unique_temp_dir("prost-protovalidate-build-buffa");
-    let proto_dir = temp_root.join("proto");
-    let out_dir = temp_root.join("out");
+) -> Result<(Builder, tempfile::TempDir), Box<dyn std::error::Error>> {
+    // The output directory; removed when the returned guard drops.
+    let out = tempfile::tempdir()?;
+    let out_dir = out.path();
+    let proto_dir = out_dir.join("proto");
     fs::create_dir_all(&proto_dir)?;
-    fs::create_dir_all(&out_dir)?;
 
     let proto_path = proto_dir.join(file_name);
     fs::write(&proto_path, proto_source)?;
@@ -56,9 +47,9 @@ fn builder_from_proto(
 
     let builder = Builder::new()
         .file_descriptor_set_path(&descriptor_path)?
-        .out_dir(&out_dir)
+        .out_dir(out_dir)
         .backend(Backend::Buffa);
-    Ok((builder, out_dir))
+    Ok((builder, out))
 }
 
 fn generate_buffa(
@@ -67,7 +58,7 @@ fn generate_buffa(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let (builder, out_dir) = builder_from_proto(file_name, proto_source)?;
     builder.compile()?;
-    Ok(fs::read_to_string(out_dir.join("validate_impl.rs"))?)
+    Ok(fs::read_to_string(out_dir.path().join("validate_impl.rs"))?)
 }
 
 #[test]
@@ -294,8 +285,8 @@ message Standard {
     builder
         .compile()
         .expect("default mode should skip runtime-only messages");
-    let generated =
-        fs::read_to_string(out_dir.join("validate_impl.rs")).expect("generated file should exist");
+    let generated = fs::read_to_string(out_dir.path().join("validate_impl.rs"))
+        .expect("generated file should exist");
     assert!(
         !generated.contains("WithCel"),
         "CEL message must be skipped:\n{generated}"
@@ -335,8 +326,8 @@ message Standard {
         .compile()
         .expect("runtime_bridge should route CEL messages to the bridge");
 
-    let generated =
-        fs::read_to_string(out_dir.join("validate_impl.rs")).expect("generated file should exist");
+    let generated = fs::read_to_string(out_dir.path().join("validate_impl.rs"))
+        .expect("generated file should exist");
 
     // The CEL message gets a bridge impl that delegates to the runtime bridge.
     assert!(
@@ -356,7 +347,10 @@ message Standard {
     // The descriptor set is embedded next to the generated code so the
     // emitted `include_bytes!` resolves at the consumer's compile time.
     assert!(
-        out_dir.join("prost_protovalidate_validate.fds").exists(),
+        out_dir
+            .path()
+            .join("prost_protovalidate_validate.fds")
+            .exists(),
         "runtime_bridge must embed the descriptor set"
     );
 }

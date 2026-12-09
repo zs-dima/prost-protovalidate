@@ -16,5 +16,5 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify validate.proto matches PROTOVALIDATE_SCHEMA_REF
+      - name: Verify vendored protos match PROTOVALIDATE_SCHEMA_REF
         run: make sync-schema-check

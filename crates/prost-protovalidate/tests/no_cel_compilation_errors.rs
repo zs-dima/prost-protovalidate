@@ -2,21 +2,13 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost_protovalidate::{Error, Validator, ValidatorOption};
 use prost_reflect::{DescriptorPool, DynamicMessage};
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
-}
-
 fn build_fixture_descriptor_set() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let temp_root = unique_temp_dir("prost-protovalidate-no-cel");
+    let temp = tempfile::tempdir()?;
+    let temp_root = temp.path();
     let proto_dir = temp_root.join("proto");
     let out_dir = temp_root.join("out");
     fs::create_dir_all(&proto_dir)?;
@@ -79,7 +71,6 @@ message PredefinedCel {
         )?;
 
     let bytes = fs::read(&descriptor_path)?;
-    let _ = fs::remove_dir_all(temp_root);
     Ok(bytes)
 }
 

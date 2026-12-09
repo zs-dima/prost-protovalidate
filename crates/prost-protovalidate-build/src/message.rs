@@ -136,7 +136,7 @@ pub(crate) fn generate_oneof_checks(
 
         let oneof_name = oneof.name().to_string();
         let field_ident = naming.field_ident(&oneof_name);
-        let msg_text = format!("{oneof_name} is required");
+        let msg_text = prost_protovalidate_types::rules_meta::oneof::REQUIRED_MESSAGE;
 
         // Real oneofs are `Option<OneofEnum>` in both prost and buffa.
         checks.push(quote! {

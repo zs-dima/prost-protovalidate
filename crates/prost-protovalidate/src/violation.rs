@@ -17,18 +17,11 @@ static FIELD_RULES_DESCRIPTOR: LazyLock<Option<MessageDescriptor>> = LazyLock::n
 ///
 /// # Construction conventions
 ///
-/// Violations are built through one of three patterns, matching the upstream
-/// conformance corpus:
-///
-/// - [`Violation::new`] — the common case; sets `rule_path` equal to
-///   `rule_id` and carries a human-readable message.
-/// - [`Violation::new`] followed by the crate-internal `with_rule_path` —
-///   combined range rules (e.g. rule id `int32.gt_lt` with rule path
-///   `int32.gt`), where the id describes the bound combination but the path
-///   points at one concrete rule field.
-/// - [`Violation::new_constraint`] — well-known format rules (e.g. rule id
-///   `string.email_empty` with rule path `string.email`); the message is
-///   intentionally left empty per the conformance spec.
+/// [`Violation::new`] sets `rule_path` equal to `rule_id`. Where the two
+/// differ — a combined range rule (rule id `int32.gt_lt`, rule path
+/// `int32.gt`) or the empty variant of a format (rule id
+/// `string.email_empty`, rule path `string.email`) — follow it with
+/// [`Violation::set_rule_path`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Violation {
@@ -83,36 +76,6 @@ impl Violation {
         out.set_rule_path(rule_id.clone());
         out.set_rule_id(rule_id);
         out.set_message(message);
-        out
-    }
-
-    /// Create a violation for a standard constraint where `rule_path` (the proto
-    /// field path, e.g. `"string.email"`) may differ from `rule_id` (the
-    /// constraint identifier, e.g. `"string.email_empty"`).
-    ///
-    /// The `message` field is intentionally left empty per the conformance spec.
-    /// Enrichment fields (`field_descriptor`, `field_value`, `rule_descriptor`,
-    /// `rule_value`) are left as `None`.
-    pub fn new_constraint(
-        field_path: impl Into<String>,
-        rule_id: impl Into<String>,
-        rule_path: impl Into<String>,
-    ) -> Self {
-        let mut out = Self {
-            proto: prost_protovalidate_types::Violation::default(),
-            #[cfg(feature = "reflect")]
-            field_descriptor: None,
-            #[cfg(feature = "reflect")]
-            field_value: None,
-            #[cfg(feature = "reflect")]
-            rule_descriptor: None,
-            #[cfg(feature = "reflect")]
-            rule_value: None,
-            extension_element: None,
-        };
-        out.set_field_path(field_path);
-        out.set_rule_path(rule_path);
-        out.set_rule_id(rule_id);
         out
     }
 

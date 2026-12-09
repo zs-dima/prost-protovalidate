@@ -13,8 +13,9 @@
 //! reflection-driven and ships no vendored case protos). Instead the buffa path
 //! reaches the runtime's conformance level **by construction**:
 //!
-//! 1. The runtime `Validator` passes the full protovalidate v1.2.2 suite
-//!    (2872/2872, verified by `make conformance`).
+//! 1. The runtime `Validator` passes the protovalidate conformance suite in
+//!    the harness's strict mode (counts and expected failures: README,
+//!    "Conformance"; gated by `make conformance-count`).
 //! 2. `prost-protovalidate-tests-buffa` proves buffa-generated `Validate`
 //!    equals the runtime `Validator` for every **standard**-rule vector.
 //! 3. This crate proves the `runtime_bridge` path (CEL / routed messages)

@@ -37,6 +37,10 @@
 //!   that should not be exposed to untrusted clients. Callers who need the
 //!   full cause for server-side logging must inspect/log the error
 //!   **before** invoking the `Into` conversion.
+//! - [`LimitExceededError`] → [`tonic::Code::InvalidArgument`] with a fixed,
+//!   generic message: the message itself exceeds the limit, so a retry of
+//!   the same message fails the same way. The `cause` names the rule and is
+//!   not forwarded.
 //!
 //! # Streaming requests
 //!
@@ -55,7 +59,7 @@
 //! ```
 
 use crate::Validate;
-use crate::error::{CompilationError, Error, RuntimeError, ValidationError};
+use crate::error::{CompilationError, Error, LimitExceededError, RuntimeError, ValidationError};
 
 impl From<ValidationError> for tonic::Status {
     fn from(err: ValidationError) -> Self {
@@ -109,12 +113,21 @@ impl From<RuntimeError> for tonic::Status {
     }
 }
 
+impl From<LimitExceededError> for tonic::Status {
+    /// Maps to [`tonic::Code::InvalidArgument`] with a fixed, generic
+    /// message; the `cause` names the rule and is **not** forwarded.
+    fn from(_err: LimitExceededError) -> Self {
+        tonic::Status::invalid_argument("message exceeds a validation limit")
+    }
+}
+
 impl From<Error> for tonic::Status {
     fn from(err: Error) -> Self {
         match err {
             Error::Validation(e) => e.into(),
             Error::Compilation(e) => e.into(),
             Error::Runtime(e) => e.into(),
+            Error::LimitExceeded(e) => e.into(),
         }
     }
 }

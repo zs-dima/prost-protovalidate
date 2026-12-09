@@ -40,7 +40,7 @@ message TestResult {
     // success is true if the test succeeded.
     bool success = 1;
     // validation_error is the error if the test failed due to validation errors.
-    buf.validate.Violations validation_error = 2;
+    Violations validation_error = 2;
     // compilation_error is the error if the test failed due to compilation errors.
     string compilation_error = 3;
     // runtime_error is the error if the test failed due to runtime errors.

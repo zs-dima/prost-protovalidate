@@ -92,7 +92,11 @@ impl TimestampRuleEval {
 
         if let Some(c) = self.r#const {
             if v != c {
-                violations.push(Violation::new("", meta::CONST_ID, meta::CONST_MESSAGE));
+                violations.push(Violation::new(
+                    "",
+                    meta::CONST_ID,
+                    meta::const_message(c.0, c.1),
+                ));
             }
         }
 
@@ -119,7 +123,11 @@ impl TimestampRuleEval {
 
             if let Some(within) = self.within {
                 if ts_abs_diff(v, now) > within {
-                    violations.push(Violation::new("", meta::WITHIN_ID, meta::WITHIN_MESSAGE));
+                    violations.push(Violation::new(
+                        "",
+                        meta::WITHIN_ID,
+                        meta::within_message(within.0, within.1),
+                    ));
                 }
             }
         }

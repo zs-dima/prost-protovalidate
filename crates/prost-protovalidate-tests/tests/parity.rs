@@ -5,10 +5,12 @@ use prost::Message;
 use prost_protovalidate::{Error, Validate, Validator, Violation};
 use prost_protovalidate_tests::parity::{
     self, AllNumericTypes, BytesContainsEmpty, BytesPatternRaw, BytesRuleMatrix, ConstInTest,
-    DurationTimestampRules, EnumDefinedOnlyContainers, FieldMaskTest, FloatFiniteRules, Inner,
-    KeywordFields, MapKeyRules, MapScalarValues, MapStringInner, NestedIgnore, OptionalScalars,
-    ParityTest, PresenceMix, RepeatedFloatUnique, RepeatedScalarItems, RequiredImplicitScalar,
-    StringRuleMatrix, StringWellKnown, TimestampRelative, VirtualOneof, VirtualOneofImplicitIgnore,
+    DurationTimestampRules, EnumDefinedOnlyContainers, EqualRangeBounds, FieldMaskTest,
+    FloatFiniteRules, FormatRuleMatrix, Inner, KeywordFields, MapKeyRules, MapScalarValues,
+    MapStringInner, NestedIgnore, NonFiniteRuleValues, OptionalScalars, ParityTest,
+    PatternUnanchored, PresenceMix, RepeatedFloatUnique, RepeatedScalarItems,
+    RequiredImplicitScalar, StringRuleMatrix, StringWellKnown, TimestampRelative, VirtualOneof,
+    VirtualOneofImplicitIgnore,
 };
 use prost_protovalidate_tests::sorted_violations;
 use prost_reflect::{DescriptorPool, DynamicMessage};
@@ -51,6 +53,29 @@ fn assert_violations_match(msg: &(impl Validate + Message), type_name: &str) {
         sorted_violations(&build_err),
         sorted_violations(&runtime_err),
     );
+}
+
+/// Assert both paths report exactly the `expected` rule ids (sorted).
+fn assert_rule_ids(msg: &(impl Validate + Message), type_name: &str, expected: &[&str]) {
+    fn sorted_ids(violations: &[Violation]) -> Vec<String> {
+        let mut ids: Vec<String> = violations
+            .iter()
+            .map(|violation| violation.rule_id().to_string())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    let build = msg
+        .validate()
+        .map_or_else(|err| sorted_ids(err.violations()), |()| Vec::new());
+    let runtime = match validate_runtime(msg, type_name) {
+        Ok(()) => Vec::new(),
+        Err(Error::Validation(err)) => sorted_ids(err.violations()),
+        Err(other) => panic!("expected ValidationError from runtime, got: {other}"),
+    };
+    assert_eq!(build, expected, "build-time rule ids");
+    assert_eq!(runtime, expected, "runtime rule ids");
 }
 
 fn valid_parity_test() -> ParityTest {
@@ -851,7 +876,16 @@ fn valid_string_well_known() -> StringWellKnown {
         uri: "https://example.com/path".to_string(),
         uuid: "550e8400-e29b-41d4-a716-446655440000".to_string(),
         ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
+        // Every non-alphanumeric RFC 7230 token character.
+        header_name: "aZ09!#$%&'*+-.^_`|~".to_string(),
     }
+}
+
+/// Hostname of exactly `len` characters, built from maximum-length labels.
+fn hostname_of_len(len: usize) -> String {
+    assert!(len > 3 * 64, "needs three full labels plus a tail");
+    let tail = "a".repeat(len - 3 * 64);
+    format!("{0}.{0}.{0}.{tail}", "a".repeat(63))
 }
 
 #[test]
@@ -868,8 +902,39 @@ fn string_well_known_invalid() {
         uri: "not a uri".to_string(),
         uuid: "not-a-uuid".to_string(),
         ulid: "not-a-ulid".to_string(),
+        header_name: "not a header".to_string(),
     };
     assert_violations_match(&msg, "parity.StringWellKnown");
+}
+
+#[test]
+fn header_name_with_comma_violates() {
+    let msg = StringWellKnown {
+        header_name: "foo,bar".to_string(),
+        ..valid_string_well_known()
+    };
+    assert_violations_match(&msg, "parity.StringWellKnown");
+    assert_rule_ids(
+        &msg,
+        "parity.StringWellKnown",
+        &["string.well_known_regex.header_name"],
+    );
+}
+
+#[test]
+fn hostname_length_limit_excludes_trailing_dot() {
+    let at_limit = StringWellKnown {
+        hostname: format!("{}.", hostname_of_len(253)),
+        ..valid_string_well_known()
+    };
+    assert_both_ok(&at_limit, "parity.StringWellKnown");
+
+    let over_limit = StringWellKnown {
+        hostname: format!("{}.", hostname_of_len(254)),
+        ..valid_string_well_known()
+    };
+    assert_violations_match(&over_limit, "parity.StringWellKnown");
+    assert_rule_ids(&over_limit, "parity.StringWellKnown", &["string.hostname"]);
 }
 
 // --- BytesRuleMatrix: every bytes rule the smoke test didn't hit ---
@@ -1101,6 +1166,158 @@ fn presence_mix_optional_set_violates_inner() {
     assert_violations_match(&msg, "parity.PresenceMix");
 }
 
+#[test]
+fn bytes_affix_rules_reject_empty_value() {
+    let msg = BytesRuleMatrix {
+        with_prefix: Vec::new(),
+        with_suffix: Vec::new(),
+        with_sub: Vec::new(),
+        ..valid_bytes_rule_matrix()
+    };
+    assert_violations_match(&msg, "parity.BytesRuleMatrix");
+    assert_rule_ids(
+        &msg,
+        "parity.BytesRuleMatrix",
+        &["bytes.contains", "bytes.prefix", "bytes.suffix"],
+    );
+}
+
+#[test]
+fn bytes_affix_rules_accept_embedded_nul() {
+    let msg = BytesRuleMatrix {
+        with_prefix: vec![0x01, 0x02, 0x00, 0x10],
+        with_suffix: vec![0x10, 0x00, 0xff, 0xfe],
+        with_sub: b"x\0ab\0y".to_vec(),
+        ..valid_bytes_rule_matrix()
+    };
+    assert_both_ok(&msg, "parity.BytesRuleMatrix");
+}
+
+// --- PatternUnanchored: `pattern` matches anywhere in the value ---
+
+#[test]
+fn pattern_unanchored_matches_inside_value() {
+    for value in ["ab", "  a  "] {
+        let msg = PatternUnanchored {
+            text: value.to_string(),
+            raw: value.as_bytes().to_vec(),
+        };
+        assert_both_ok(&msg, "parity.PatternUnanchored");
+    }
+}
+
+#[test]
+fn pattern_unanchored_without_match_violates() {
+    let msg = PatternUnanchored {
+        text: " ".to_string(),
+        raw: b" ".to_vec(),
+    };
+    assert_violations_match(&msg, "parity.PatternUnanchored");
+    assert_rule_ids(
+        &msg,
+        "parity.PatternUnanchored",
+        &["bytes.pattern", "string.pattern"],
+    );
+}
+
+// --- FormatRuleMatrix: formats pinned against the schema ---
+
+fn valid_format_rule_matrix() -> FormatRuleMatrix {
+    FormatRuleMatrix {
+        ip: "192.0.2.1".to_string(),
+        address: "example.com".to_string(),
+        host_and_port: "example.com:8080".to_string(),
+        ip_with_prefixlen: "192.0.2.1/24".to_string(),
+        ipv4_with_prefixlen: "192.0.2.1/24".to_string(),
+        ipv6_with_prefixlen: "2001:db8::1/64".to_string(),
+        ip_prefix: "192.0.2.0/24".to_string(),
+        ipv4_prefix: "192.0.2.0/24".to_string(),
+        ipv6_prefix: "2001:db8::/32".to_string(),
+        tuuid: "550e8400e29b41d4a716446655440000".to_string(),
+        uri_ref: "./path?q=1".to_string(),
+        protobuf_fqn: "buf.validate.Message".to_string(),
+        protobuf_dot_fqn: ".buf.validate.Message".to_string(),
+        header_value_loose: "any value".to_string(),
+        len_bytes: "abcd".to_string(),
+        bytes_const: vec![0x00, 0x99],
+        bytes_ip: vec![192, 0, 2, 1],
+        bytes_ipv4: vec![192, 0, 2, 1],
+        bytes_ipv6: vec![1; 16],
+        bytes_uuid: vec![1; 16],
+    }
+}
+
+#[test]
+fn format_rule_matrix_valid() {
+    assert_both_ok(&valid_format_rule_matrix(), "parity.FormatRuleMatrix");
+}
+
+#[test]
+fn host_and_port_requires_a_port() {
+    let msg = FormatRuleMatrix {
+        host_and_port: "example.com".to_string(),
+        ..valid_format_rule_matrix()
+    };
+    assert_rule_ids(&msg, "parity.FormatRuleMatrix", &["string.host_and_port"]);
+}
+
+#[test]
+fn uri_ref_accepts_the_empty_string() {
+    // The empty string is a valid URI reference; the schema defines no
+    // `string.uri_ref_empty` rule.
+    let msg = FormatRuleMatrix {
+        uri_ref: String::new(),
+        ..valid_format_rule_matrix()
+    };
+    assert_rule_ids(&msg, "parity.FormatRuleMatrix", &[]);
+}
+
+/// `validate.proto` defines `bytes.<format>_empty` on the format's own rule
+/// field, so its rule path is the format id.
+#[test]
+fn empty_bytes_format_value_reports_the_format_rule_path() {
+    for (msg, id, path) in [
+        (
+            FormatRuleMatrix {
+                bytes_ip: Vec::new(),
+                ..valid_format_rule_matrix()
+            },
+            "bytes.ip_empty",
+            "bytes.ip",
+        ),
+        (
+            FormatRuleMatrix {
+                bytes_ipv4: Vec::new(),
+                ..valid_format_rule_matrix()
+            },
+            "bytes.ipv4_empty",
+            "bytes.ipv4",
+        ),
+        (
+            FormatRuleMatrix {
+                bytes_ipv6: Vec::new(),
+                ..valid_format_rule_matrix()
+            },
+            "bytes.ipv6_empty",
+            "bytes.ipv6",
+        ),
+        (
+            FormatRuleMatrix {
+                bytes_uuid: Vec::new(),
+                ..valid_format_rule_matrix()
+            },
+            "bytes.uuid_empty",
+            "bytes.uuid",
+        ),
+    ] {
+        assert_violations_match(&msg, "parity.FormatRuleMatrix");
+        let error = msg.validate().expect_err("an empty value violates");
+        let violation = &error.violations()[0];
+        assert_eq!(violation.rule_id(), id);
+        assert_eq!(violation.rule_path(), path);
+    }
+}
+
 // --- BytesPatternRaw: F8 regression guard ---
 
 #[test]
@@ -1151,6 +1368,106 @@ fn bytes_pattern_raw_lowercase_violates_both_paths() {
 
 // --- FloatFiniteRules: C1 regression guards (NaN / Infinity / finite) ---
 
+#[test]
+fn nan_violates_each_rule_independently() {
+    // As in the schema's CEL: NaN violates the range rule with that rule's
+    // own id and message, and `finite` does not suppress the range rule.
+    let range_only = FloatFiniteRules {
+        range_f: f32::NAN,
+        ..valid_float_finite_rules()
+    };
+    assert_violations_match(&range_only, "parity.FloatFiniteRules");
+    assert_rule_ids(&range_only, "parity.FloatFiniteRules", &["float.gte_lte"]);
+    let message = range_only
+        .validate()
+        .expect_err("NaN violates the range")
+        .violations()[0]
+        .message()
+        .to_string();
+    assert_eq!(
+        message,
+        "must be greater than or equal to 0 and less than or equal to 100"
+    );
+
+    let finite_and_range = FloatFiniteRules {
+        finite_range: f64::NAN,
+        ..valid_float_finite_rules()
+    };
+    assert_violations_match(&finite_and_range, "parity.FloatFiniteRules");
+    assert_rule_ids(
+        &finite_and_range,
+        "parity.FloatFiniteRules",
+        &["double.finite", "double.gte_lte"],
+    );
+
+    let infinite = FloatFiniteRules {
+        finite_range: f64::INFINITY,
+        ..valid_float_finite_rules()
+    };
+    assert_rule_ids(
+        &infinite,
+        "parity.FloatFiniteRules",
+        &["double.finite", "double.gte_lte"],
+    );
+}
+
+/// `validate.proto`: `rules.lt >= rules.gt` selects `int32.gt_lt`, which
+/// no value satisfies when the bounds are equal.
+#[test]
+fn equal_strict_bounds_select_the_inclusive_rule() {
+    for no_value in [4, 5, 6] {
+        let msg = EqualRangeBounds {
+            exactly_five: 5,
+            no_value,
+            exactly_one: 1.0,
+        };
+        assert_violations_match(&msg, "parity.EqualRangeBounds");
+        assert_rule_ids(&msg, "parity.EqualRangeBounds", &["int32.gt_lt"]);
+    }
+}
+
+#[test]
+fn infinite_and_nan_rule_values_match_the_runtime() {
+    let valid = NonFiniteRuleValues {
+        lt_inf: 1.0,
+        gt_neg_inf: 1.0,
+        in_inf: f64::INFINITY,
+        not_in_inf: 0.0,
+        nan_bound: 100.0,
+        gt_nan: 0.0,
+    };
+    assert_both_ok(&valid, "parity.NonFiniteRuleValues");
+
+    // `{ gt: nan, lt: 5 }`: neither `lt >= gt` nor `lt < gt` holds, so no
+    // range rule applies, to a NaN value either.
+    let nan_against_nan_bound = NonFiniteRuleValues {
+        nan_bound: f32::NAN,
+        ..valid
+    };
+    assert_both_ok(&nan_against_nan_bound, "parity.NonFiniteRuleValues");
+
+    let invalid = NonFiniteRuleValues {
+        lt_inf: f64::INFINITY,
+        gt_neg_inf: f32::NEG_INFINITY,
+        in_inf: 2.0,
+        not_in_inf: f32::NEG_INFINITY,
+        gt_nan: f64::NAN,
+        ..valid
+    };
+    assert_violations_match(&invalid, "parity.NonFiniteRuleValues");
+    assert_rule_ids(
+        &invalid,
+        "parity.NonFiniteRuleValues",
+        &[
+            "double.gt",
+            "double.in",
+            "double.lt",
+            "float.gt",
+            "float.not_in",
+        ],
+    );
+}
+
 fn valid_float_finite_rules() -> FloatFiniteRules {
     FloatFiniteRules {
         range_f: 50.0,
@@ -1159,9 +1476,7 @@ fn valid_float_finite_rules() -> FloatFiniteRules {
         finite_range: 0.5,
         gt_lt_f: 50.0,
         // `gt_lt_excl_f`: gt=100, lt=0 — exclusive range. Any value outside
-        // [0, 100] satisfies (both conditions). Pick 200.0 so the "valid"
-        // fixture passes; NaN tests will short-circuit before this check
-        // anyway via the NaN range guard.
+        // [0, 100] satisfies it; pick 200.0.
         gt_lt_excl_f: 200.0,
         gt_lte_d: 50.0,
         // `gte_lt_excl_d`: gte=100, lt=0 — exclusive. Pick 200.0.
@@ -1238,7 +1553,7 @@ fn float_plus_infinity_passes_range_when_not_finite_required() {
     assert_violations_match(&msg, "parity.FloatFiniteRules");
 }
 
-// --- T1: NaN coverage for every distinct nan_range_rule_id branch ---
+// --- T1: NaN coverage for every bound combination ---
 
 #[test]
 fn nan_gt_lt_inclusive_emits_runtime_rule_id() {

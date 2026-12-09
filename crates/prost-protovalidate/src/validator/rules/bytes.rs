@@ -19,6 +19,9 @@ pub(crate) struct BytesRuleEval {
     contains: Option<Vec<u8>>,
     r#in: HashSet<Vec<u8>>,
     not_in: HashSet<Vec<u8>>,
+    // Rendered once: the lists keep schema order, which the sets do not.
+    in_message: String,
+    not_in_message: String,
     well_known: Option<BytesWellKnown>,
 }
 
@@ -66,6 +69,8 @@ impl BytesRuleEval {
             contains: rules.contains.clone(),
             r#in: rules.r#in.iter().cloned().collect(),
             not_in: rules.not_in.iter().cloned().collect(),
+            in_message: meta::in_message(&rules.r#in),
+            not_in_message: meta::not_in_message(&rules.not_in),
             well_known,
         })
     }
@@ -183,54 +188,54 @@ impl BytesRuleEval {
         }
 
         if !self.r#in.is_empty() && !self.r#in.contains(b.as_ref()) {
-            violations.push(Violation::new("", meta::IN_ID, meta::IN_MESSAGE));
+            violations.push(Violation::new("", meta::IN_ID, self.in_message.clone()));
         }
         if self.not_in.contains(b.as_ref()) {
-            violations.push(Violation::new("", meta::NOT_IN_ID, meta::NOT_IN_MESSAGE));
+            violations.push(Violation::new(
+                "",
+                meta::NOT_IN_ID,
+                self.not_in_message.clone(),
+            ));
         }
 
         if let Some(wk) = self.well_known {
             match wk {
                 BytesWellKnown::Ip => {
                     if b.is_empty() {
-                        violations.push(Violation::new(
-                            "",
-                            meta::IP_EMPTY_ID,
-                            meta::IP_EMPTY_MESSAGE,
-                        ));
+                        violations.push(
+                            Violation::new("", meta::IP_EMPTY_ID, meta::IP_EMPTY_MESSAGE)
+                                .with_rule_path(meta::IP_ID),
+                        );
                     } else if b.len() != 4 && b.len() != 16 {
                         violations.push(Violation::new("", meta::IP_ID, meta::IP_MESSAGE));
                     }
                 }
                 BytesWellKnown::Ipv4 => {
                     if b.is_empty() {
-                        violations.push(Violation::new(
-                            "",
-                            meta::IPV4_EMPTY_ID,
-                            meta::IPV4_EMPTY_MESSAGE,
-                        ));
+                        violations.push(
+                            Violation::new("", meta::IPV4_EMPTY_ID, meta::IPV4_EMPTY_MESSAGE)
+                                .with_rule_path(meta::IPV4_ID),
+                        );
                     } else if b.len() != 4 {
                         violations.push(Violation::new("", meta::IPV4_ID, meta::IPV4_MESSAGE));
                     }
                 }
                 BytesWellKnown::Ipv6 => {
                     if b.is_empty() {
-                        violations.push(Violation::new(
-                            "",
-                            meta::IPV6_EMPTY_ID,
-                            meta::IPV6_EMPTY_MESSAGE,
-                        ));
+                        violations.push(
+                            Violation::new("", meta::IPV6_EMPTY_ID, meta::IPV6_EMPTY_MESSAGE)
+                                .with_rule_path(meta::IPV6_ID),
+                        );
                     } else if b.len() != 16 {
                         violations.push(Violation::new("", meta::IPV6_ID, meta::IPV6_MESSAGE));
                     }
                 }
                 BytesWellKnown::Uuid => {
                     if b.is_empty() {
-                        violations.push(Violation::new_constraint(
-                            "",
-                            meta::UUID_EMPTY_ID,
-                            meta::UUID_ID,
-                        ));
+                        violations.push(
+                            Violation::new("", meta::UUID_EMPTY_ID, meta::UUID_EMPTY_MESSAGE)
+                                .with_rule_path(meta::UUID_ID),
+                        );
                     } else if b.len() != 16 {
                         violations.push(Violation::new("", meta::UUID_ID, meta::UUID_MESSAGE));
                     }
@@ -281,5 +286,33 @@ mod tests {
 
         let good = prost_reflect::Value::Bytes(vec![0_u8; 16].into());
         assert!(eval.evaluate(&good, &cfg).is_ok());
+    }
+
+    /// `validate.proto` defines `bytes.<format>_empty` on the format's own
+    /// rule field, so the rule path of the empty variant is the format id.
+    #[test]
+    fn empty_well_known_value_reports_the_format_rule_path() {
+        use prost_protovalidate_types::bytes_rules::WellKnown;
+
+        let cfg = crate::config::ValidationConfig::default();
+        let empty = prost_reflect::Value::Bytes(Vec::<u8>::new().into());
+        for (well_known, id, path) in [
+            (WellKnown::Ip(true), "bytes.ip_empty", "bytes.ip"),
+            (WellKnown::Ipv4(true), "bytes.ipv4_empty", "bytes.ipv4"),
+            (WellKnown::Ipv6(true), "bytes.ipv6_empty", "bytes.ipv6"),
+            (WellKnown::Uuid(true), "bytes.uuid_empty", "bytes.uuid"),
+        ] {
+            let rules = prost_protovalidate_types::BytesRules {
+                well_known: Some(well_known),
+                ..Default::default()
+            };
+            let eval = BytesRuleEval::new(&rules).expect("bytes rules should compile");
+            let Err(crate::error::Error::Validation(error)) = eval.evaluate(&empty, &cfg) else {
+                panic!("an empty value violates {id}");
+            };
+            let violation = &error.violations()[0];
+            assert_eq!(violation.rule_id(), id);
+            assert_eq!(violation.rule_path(), path);
+        }
     }
 }

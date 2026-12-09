@@ -18,8 +18,8 @@ Por defecto, `prost-protovalidate` evalúa las restricciones de `buf.validate` (
 - **Evaluación de CEL**: Admite por completo la compilación y evaluación de condiciones de Common Expression Language (CEL) para restricciones cruzadas o complejas.
 - **El proto es la única fuente de verdad**: Define reglas de validación dentro de los archivos `.proto` utilizando `buf.validate` y aplícalas automáticamente en Rust.
 - **Una biblioteca para `prost` y `buffa`**: Las mismas reglas de `buf.validate`, el mismo resultado de violaciones, independientemente de qué runtime de protobuf genere tus tipos. Usa `Builder::backend(Backend::Buffa)` para buffa (`buffa-build` o un envoltorio como `connectrpc-build`).
-- **Dos motores, una fuente de reglas**: El `Validator` de tiempo de ejecución y el generador en tiempo de compilación consumen los IDs y mensajes de reglas canónicos en `prost-protovalidate-types::rules_meta`, por lo que no pueden divergir; un barrido de paridad impulsado por descriptores asegura violaciones idénticas en ambos motores.
-- **Conformidad verificada por harness**: El motor de tiempo de ejecución pasa la suite de conformidad completa de protovalidate upstream: **2872/2872** pruebas (protovalidate v1.2.2, 0 fallos esperados).
+- **Dos motores, una fuente de reglas**: El `Validator` de tiempo de ejecución y el generador en tiempo de compilación consumen los IDs y mensajes de reglas canónicos en `prost-protovalidate-types::rules_meta`; un barrido de paridad impulsado por descriptores asegura violaciones idénticas en ambos motores, y una prueba exige que el barrido viole cada ID de regla del esquema.
+- **Conformidad verificada por harness**: El motor de tiempo de ejecución pasa los **2886/2886** casos de la suite de conformidad de protovalidate upstream (v1.3.0) en el modo estricto del harness, que también compara el texto de los mensajes de violación allí donde el corpus lo indica.
 - **Enrutamiento fail-closed o de cobertura total**: `fail_on_runtime_only(true)` convierte cualquier regla que el generador no pueda cubrir en un error de compilación definitivo (para servicios que no incluyen ningún validador en tiempo de ejecución); en buffa, `runtime_bridge(true)` delega esos mensajes al motor de ejecución embebido para cobertura completa de CEL.
 - **Tres niveles de huella**: completo (`cel`, predeterminado) ⊃ `reflect` (`Validator` de tiempo de ejecución sin CEL) ⊃ slim (`default-features = false`; validación solo en tiempo de compilación, sin `prost-reflect` en el grafo de dependencias).
 - **Integración gRPC**: Característica opcional `tonic` que mapea `ValidationError` a `tonic::Status`, y `tonic-types` adjunta detalles a nivel de campo de `google.rpc.BadRequest`.
@@ -41,7 +41,7 @@ Agrega las dependencias a tu `Cargo.toml`:
 ```toml
 [dependencies]
 prost = "0.14"
-prost-protovalidate = "0.6"
+prost-protovalidate = "0.7"
 ```
 
 ### Flags de características
@@ -57,7 +57,7 @@ Para mantener el `Validator` de tiempo de ejecución pero deshabilitar CEL (elim
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false, features = ["reflect"] }
+prost-protovalidate = { version = "0.7", default-features = false, features = ["reflect"] }
 ```
 
 Sin `cel`, las reglas estándar (comprobaciones de rango, restricciones de cadena, validadores de formato, etc.) funcionan normalmente. Los mensajes con expresiones CEL o reglas CEL predefinidas producirán un `CompilationError` en tiempo de validación.
@@ -66,7 +66,7 @@ Para validación solo en tiempo de compilación (el `impl Validate` generado por
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false }
+prost-protovalidate = { version = "0.7", default-features = false }
 ```
 
 ### Uso
@@ -112,11 +112,12 @@ validator.validate(&request)?;
 
 ## Compatibilidad
 
-| prost-protovalidate | prost | prost-reflect | MSRV |
-| ------------------- | ----- | ------------- | ---- |
-| 0.6.x               | 0.14  | 0.16          | 1.86 |
-| 0.5.x               | 0.14  | 0.16          | 1.86 |
-| 0.4.x               | 0.14  | 0.16          | 1.86 |
+| prost-protovalidate | protovalidate | prost | prost-reflect | MSRV |
+| ------------------- | ------------- | ----- | ------------- | ---- |
+| 0.7.x               | v1.3.0        | 0.14  | 0.16          | 1.86 |
+| 0.6.x               | v1.2.2        | 0.14  | 0.16          | 1.86 |
+| 0.5.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
+| 0.4.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
 
 ## Modos de validación
 
@@ -147,13 +148,26 @@ let validator = Validator::new();
 validator.validate(&msg)?;
 ```
 
+Las reglas CEL disponen de la biblioteca estándar de CEL, la extensión de cadenas (`lowerAscii`, `replace`, `split`, `substring`, `format`, ...) y las funciones de protovalidate, como en la implementación de referencia en Go.
+
+Una evaluación de regla puede realizar 1 000 000 de iteraciones de comprensión (`all`, `exists`, `map`, `filter`), incluidas las anidadas; por encima de eso la validación falla con `Error::LimitExceeded`. El límite cuenta iteraciones, no tiempo: una función llamada dentro de una comprensión, como `x in list`, es una iteración sea cual sea lo que recorre. Donde una regla recorre un campo repetido, acota el campo con `repeated.max_items`. `ValidatorOption::CelIterationLimit` fija el límite (`None` lo elimina):
+
+```rust
+use std::num::NonZeroU64;
+
+use prost_protovalidate::{Validator, ValidatorOption};
+
+let validator =
+    Validator::with_options(&[ValidatorOption::CelIterationLimit(NonZeroU64::new(50_000))]);
+```
+
 ### Validación en tiempo de ejecución sin CEL (ligera)
 
 Para servicios que no usan CEL. Deshabilitar la característica `cel` elimina `cel`, `chrono`, `pastey` y las dependencias transitivas de `thiserror` 1.x. Combina de forma natural con los validadores en tiempo de compilación descritos arriba para un árbol de dependencias libre de CEL de principio a fin.
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false }
+prost-protovalidate = { version = "0.7", default-features = false }
 ```
 
 Las reglas estándar funcionan normalmente; los mensajes con reglas CEL producen un `CompilationError`.
@@ -180,7 +194,7 @@ Habilita la característica `tonic` para mapear errores de validación a estados
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", features = ["tonic"] }
+prost-protovalidate = { version = "0.7", features = ["tonic"] }
 tonic = "0.14"
 ```
 
@@ -205,11 +219,13 @@ impl my_proto::greeter_server::Greeter for GreeterImpl {
 
 `ValidationError` mapea a `Code::InvalidArgument`. `CompilationError` / `RuntimeError` (y las variantes unificadas `Error::Compilation` / `Error::Runtime`) mapean a `Code::Internal` con un **mensaje fijo, genérico** — las cadenas `cause` subyacentes pueden contener nombres de campos proto y detalles internos de CEL que no deben ser expuestos a clientes no confiables. Registra el error original del lado del servidor antes de convertir si necesitas la causa completa.
 
+`LimitExceededError` (`Error::LimitExceeded`, véase `ValidatorOption::CelIterationLimit`) mapea a `Code::InvalidArgument`, también con un mensaje fijo: es el propio mensaje el que supera el límite, así que el mismo mensaje falla igual al reintentarlo.
+
 Habilitar la característica adicional `tonic-types` adjunta un detalle de `google.rpc.BadRequest` a los estados de fallo de validación, con un `FieldViolation` por violación, para que los clientes puedan analizar errores a nivel de campo de forma programática:
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", features = ["tonic-types"] }
+prost-protovalidate = { version = "0.7", features = ["tonic-types"] }
 ```
 
 ## Generación de código en tiempo de compilación
@@ -219,11 +235,11 @@ Agrega `prost-protovalidate-build` a tus dependencias de compilación:
 ```toml
 [dependencies]
 prost = "0.14"
-prost-protovalidate = "0.6"
+prost-protovalidate = "0.7"
 
 [build-dependencies]
 prost-build = "0.14"
-prost-protovalidate-build = "0.6"
+prost-protovalidate-build = "0.7"
 ```
 
 En tu `build.rs`:
@@ -268,7 +284,13 @@ make conformance    # suite de conformidad (requiere Go)
 
 ## Conformidad
 
-Conformidad completa con la suite de pruebas de bufbuild protovalidate (v1.2.2): **2872/2872 pruebas superadas** (0 fallos esperados).
+El motor de tiempo de ejecución pasa **2886/2886 casos** de la suite de pruebas de bufbuild protovalidate (v1.3.0), sin fallos esperados.
+
+El harness se ejecuta con `--strict_message --strict_error`, igual que la implementación de referencia en Go: se compara el tipo de error, y el texto de los mensajes de violación allí donde el corpus lo indica (unas 370 expectativas en v1.3.0; ninguna para reglas CEL a nivel de mensaje). La prueba `upstream_messages` cubre el resto de las reglas estándar: se viola cada ID de regla del esquema y su mensaje se comprueba contra la plantilla de `validate.proto`. El texto de los mensajes sigue al `validate.proto` fijado y cambia cuando cambia la versión fijada.
+
+El valor de una regla `float` se muestra en su forma más corta: `gt: 0.1` produce `must be greater than 0.1`. CEL no tiene `float`, así que las implementaciones basadas en CEL amplían el valor a `double` e imprimen `0.10000000149011612`; el corpus no indica ningún mensaje con un valor `float` fraccionario.
+
+Al compilar las reglas CEL, incluidas las predefinidas, se comprueban dos errores de tipos: seleccionar un campo que el mensaje no define y llamar a una función miembro sobre un escalar que ninguna de sus sobrecargas acepta. Cualquier otro error de tipos es un error de ejecución, y solo cuando la evaluación llega a él: `&&` y `||` pueden saltarse el operando que falla.
 
 La conformidad usa un harness upstream con versión fijada de `github.com/bufbuild/protovalidate/tools/protovalidate-conformance`.
 
@@ -279,13 +301,19 @@ Las versiones fijadas están definidas en el `Makefile` de la raíz del reposito
 
 ### Plan de actualización
 
-1. Incrementa `PROTOVALIDATE_TOOLS_VERSION` y `PROTOVALIDATE_SCHEMA_REF` en `Makefile`.
-2. Sincroniza `validate.proto` usando el flujo de trabajo en `crates/prost-protovalidate-types/SYNC.md`.
-3. Ejecuta la suite de conformidad y actualiza `expected_failures.yaml` con cualquier nuevo fallo:
-   - `make conformance`
-4. Ejecuta pruebas de regresión:
+1. Incrementa `PROTOVALIDATE_TOOLS_VERSION` y `PROTOVALIDATE_SCHEMA_REF` en `Makefile`. El harness requiere la versión de Go indicada en el `tools/go.mod` upstream (1.26 para v1.3.0).
+2. Sincroniza `validate.proto` y `harness.proto` usando el flujo de trabajo en `crates/prost-protovalidate-types/SYNC.md`.
+3. Compila y ejecuta las pruebas:
    - `cargo test --all-features`
-5. Confirma en un mismo commit el incremento de versión y los cambios en `expected_failures.yaml`.
+
+   Un formato well-known añadido upstream no compila en ninguno de los dos motores hasta que se implementa. Un ID de regla añadido upstream hace fallar la prueba `upstream_messages` hasta que un vector del barrido lo viola, y un campo de regla hace fallar la prueba `rule_coverage` hasta que `crates/prost-protovalidate-tests/proto/parity.proto` lo use; el barrido de paridad compara entonces ambos motores en él.
+4. Ejecuta la suite de conformidad; corrige el texto de los mensajes en `crates/prost-protovalidate-types/src/rules_meta.rs` y actualiza `expected_failures.yaml` con cualquier fallo que persista:
+   - `make conformance`
+5. Ajusta `CONFORMANCE_TOTAL` y `CONFORMANCE_PASSED` en `Makefile` y el número de casos en ambos README a los que imprime el harness, y verifícalos:
+   - `make conformance-count`
+6. Ejecuta la verificación completa:
+   - `make pre-commit`
+7. Confirma en un mismo commit el incremento de versión y los cambios en `expected_failures.yaml`.
 
 ## Licencia
 

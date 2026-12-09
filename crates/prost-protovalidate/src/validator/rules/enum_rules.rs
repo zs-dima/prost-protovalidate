@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use prost_protovalidate_types::rules_meta::enumeration as meta;
 
 use crate::config::ValidationConfig;
@@ -8,16 +6,17 @@ use crate::violation::Violation;
 
 pub(crate) struct EnumRuleEval {
     r#const: Option<i32>,
-    r#in: HashSet<i32>,
-    not_in: HashSet<i32>,
+    // Schema order: the messages render the lists as written.
+    r#in: Vec<i32>,
+    not_in: Vec<i32>,
 }
 
 impl EnumRuleEval {
     pub fn new(rules: &prost_protovalidate_types::EnumRules) -> Self {
         Self {
             r#const: rules.r#const,
-            r#in: rules.r#in.iter().copied().collect(),
-            not_in: rules.not_in.iter().copied().collect(),
+            r#in: rules.r#in.clone(),
+            not_in: rules.not_in.clone(),
         }
     }
 
@@ -43,16 +42,18 @@ impl EnumRuleEval {
         }
 
         if !self.r#in.is_empty() && !self.r#in.contains(&v) {
-            let values: Vec<i32> = self.r#in.iter().copied().collect();
-            violations.push(Violation::new("", meta::IN_ID, meta::in_message(&values)));
+            violations.push(Violation::new(
+                "",
+                meta::IN_ID,
+                meta::in_message(&self.r#in),
+            ));
         }
 
         if self.not_in.contains(&v) {
-            let values: Vec<i32> = self.not_in.iter().copied().collect();
             violations.push(Violation::new(
                 "",
                 meta::NOT_IN_ID,
-                meta::not_in_message(&values),
+                meta::not_in_message(&self.not_in),
             ));
         }
 

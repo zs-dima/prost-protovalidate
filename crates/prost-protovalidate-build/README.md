@@ -11,7 +11,7 @@ Add the dependency to your `Cargo.toml`:
 ```toml
 [build-dependencies]
 prost-build = "0.14"
-prost-protovalidate-build = "0.6"
+prost-protovalidate-build = "0.7"
 ```
 
 In your `build.rs`:

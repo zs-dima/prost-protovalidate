@@ -8,8 +8,9 @@ use prost_reflect::{
 };
 
 use prost_protovalidate_types::{
-    FieldConstraintsDynExt, FieldConstraintsExt, FieldRules, Ignore, MessageConstraintsExt,
-    MessageRules, OneofConstraintsExt, field_rules,
+    FieldConstraintsDynExt, FieldConstraintsExt, FieldRules, Ignore, MessageConstraintsDynExt,
+    MessageConstraintsExt, MessageRules, OneofConstraintsDynExt, OneofConstraintsExt, field_rules,
+    has_undefined_rule_data,
 };
 
 use crate::error::CompilationError;
@@ -21,6 +22,8 @@ use super::evaluator::any::AnyEval;
 use super::evaluator::cel::{
     CelFieldEval, CelMessageEval, CelRuleProgram, CelViolationMode, compile_programs,
 };
+#[cfg(feature = "cel")]
+use super::evaluator::cel_check::StaticType;
 use super::evaluator::embedded::EmbeddedMessageEval;
 use super::evaluator::enum_check::DefinedEnumEval;
 use super::evaluator::field::{FieldEval, IgnoreMode};
@@ -199,16 +202,20 @@ impl Builder {
             }
         };
 
+        if let Err(err) = self.resolve_rules(desc.message_constraints_dynamic(), desc.full_name()) {
+            state.set_err(err);
+            return state;
+        }
+
         if let Some(ref rules) = msg_rules {
-            if let Err(err) = Self::process_message_expressions(desc.full_name(), rules, &mut state)
-            {
+            if let Err(err) = Self::process_message_expressions(desc, rules, &mut state) {
                 state.set_err(err);
                 return state;
             }
             Self::process_message_oneof_rules(desc, rules, &mut state);
         }
 
-        if let Err(err) = Self::process_oneof_rules(desc, &mut state) {
+        if let Err(err) = self.process_oneof_rules(desc, &mut state) {
             state.set_err(err);
             return state;
         }
@@ -218,7 +225,7 @@ impl Builder {
 
     #[cfg(feature = "cel")]
     fn process_message_expressions(
-        _full_name: &str,
+        desc: &MessageDescriptor,
         msg_rules: &MessageRules,
         state: &mut MessageEvalState,
     ) -> Result<(), CompilationError> {
@@ -226,8 +233,8 @@ impl Builder {
             &msg_rules.cel_expression,
             &msg_rules.cel,
             "cel",
-            CelViolationMode::MessageExpression,
-            CelViolationMode::MessageRule,
+            CelViolationMode::Message,
+            &StaticType::of_message(desc),
         )?;
         if !programs.is_empty() {
             state.append(Box::new(CelMessageEval { programs }));
@@ -237,16 +244,17 @@ impl Builder {
 
     #[cfg(not(feature = "cel"))]
     fn process_message_expressions(
-        full_name: &str,
+        desc: &MessageDescriptor,
         msg_rules: &MessageRules,
         _state: &mut MessageEvalState,
     ) -> Result<(), CompilationError> {
         if !msg_rules.cel_expression.is_empty() || !msg_rules.cel.is_empty() {
             return Err(CompilationError {
                 cause: format!(
-                    "message `{full_name}` has CEL expression rules but the `cel` feature \
+                    "message `{}` has CEL expression rules but the `cel` feature \
                      is not enabled; enable with \
-                     `prost-protovalidate = {{ features = [\"cel\"] }}`"
+                     `prost-protovalidate = {{ features = [\"cel\"] }}`",
+                    desc.full_name()
                 ),
             });
         }
@@ -296,6 +304,7 @@ impl Builder {
     }
 
     fn process_oneof_rules(
+        &self,
         desc: &MessageDescriptor,
         state: &mut MessageEvalState,
     ) -> Result<(), CompilationError> {
@@ -303,6 +312,7 @@ impl Builder {
             if oneof.is_synthetic() {
                 continue;
             }
+            self.resolve_rules(oneof.oneof_constraints_dynamic(), oneof.full_name())?;
             let required = oneof.try_is_required().map_err(|err| CompilationError {
                 cause: format!(
                     "failed to decode oneof rules for {}.{}: {err}",
@@ -326,21 +336,22 @@ impl Builder {
         cache: &mut HashMap<String, Arc<MessageEval>>,
     ) {
         for field in desc.fields() {
-            let field_rules_dynamic = match self.resolve_field_rules_dynamic(&field) {
-                Ok(rules) => rules,
-                Err(err) => {
-                    let fld_eval = FieldEval {
-                        value: ValueEval::new(field.clone()),
-                        required: false,
-                        has_presence: field.supports_presence(),
-                        is_legacy_required: field.is_required(),
-                        ignore: IgnoreMode::Unspecified,
-                        err: Some(err),
-                    };
-                    state.append_nested(Box::new(fld_eval));
-                    continue;
-                }
-            };
+            let field_rules_dynamic =
+                match self.resolve_rules(field.field_constraints_dynamic(), field.full_name()) {
+                    Ok(rules) => rules,
+                    Err(err) => {
+                        let fld_eval = FieldEval {
+                            value: ValueEval::new(field.clone()),
+                            required: false,
+                            has_presence: field.supports_presence(),
+                            is_legacy_required: field.is_required(),
+                            ignore: IgnoreMode::Unspecified,
+                            err: Some(err),
+                        };
+                        state.append_nested(Box::new(fld_eval));
+                        continue;
+                    }
+                };
 
             let field_rules = match field.field_constraints() {
                 Ok(rules) => rules,
@@ -377,20 +388,24 @@ impl Builder {
         }
     }
 
-    fn resolve_field_rules_dynamic(
+    /// The rules of `owner` (a field, message or oneof) reparsed through the
+    /// builder's pool, so extensions from user-provided descriptor sets
+    /// resolve. Fails on rule data the schema does not define, unless unknown
+    /// fields are allowed.
+    fn resolve_rules(
         &self,
-        field: &FieldDescriptor,
+        raw_rules: Option<DynamicMessage>,
+        owner: &str,
     ) -> Result<Option<DynamicMessage>, CompilationError> {
-        let Some(raw_rules) = field.field_constraints_dynamic() else {
+        let Some(raw_rules) = raw_rules else {
             return Ok(None);
         };
 
         let resolved_rules = self.reparse_with_descriptor_pool(&raw_rules)?;
-        if !self.allow_unknown_fields && has_unknown_fields_recursive(&resolved_rules) {
+        if !self.allow_unknown_fields && has_undefined_rule_data(&resolved_rules) {
             return Err(CompilationError {
                 cause: format!(
-                    "unknown rules in {}; provide additional descriptor sets or enable AllowUnknownFields",
-                    field.full_name()
+                    "unknown rules in {owner}; provide additional descriptor sets or enable AllowUnknownFields"
                 ),
             });
         }
@@ -490,7 +505,7 @@ impl Builder {
         validate_rule_type_matches_field(fdesc, field_rules, nested)?;
         validate_repeated_unique_rule_type(fdesc, field_rules, nested)?;
         Self::process_ignore_empty(fdesc, ignore, val_eval, nested);
-        Self::process_field_expressions(fdesc.full_name(), field_rules, val_eval)?;
+        Self::process_field_expressions(fdesc, field_rules, val_eval, nested)?;
         self.process_embedded_message(fdesc, val_eval, cache, nested)?;
         self.process_wrapper_rules(
             fdesc,
@@ -537,16 +552,17 @@ impl Builder {
 
     #[cfg(feature = "cel")]
     fn process_field_expressions(
-        _full_name: &str,
+        fdesc: &FieldDescriptor,
         field_rules: &FieldRules,
         val_eval: &mut ValueEval,
+        nested: bool,
     ) -> Result<(), CompilationError> {
         let programs = compile_programs(
             &field_rules.cel_expression,
             &field_rules.cel,
             "cel",
             CelViolationMode::Field,
-            CelViolationMode::Field,
+            &StaticType::of_field_value(fdesc, nested),
         )?;
         if !programs.is_empty() {
             val_eval.push_rule(Box::new(CelFieldEval { programs }));
@@ -556,16 +572,18 @@ impl Builder {
 
     #[cfg(not(feature = "cel"))]
     fn process_field_expressions(
-        full_name: &str,
+        fdesc: &FieldDescriptor,
         field_rules: &FieldRules,
         _val_eval: &mut ValueEval,
+        _nested: bool,
     ) -> Result<(), CompilationError> {
         if !field_rules.cel_expression.is_empty() || !field_rules.cel.is_empty() {
             return Err(CompilationError {
                 cause: format!(
-                    "field `{full_name}` has CEL expression rules but the `cel` feature \
+                    "field `{}` has CEL expression rules but the `cel` feature \
                      is not enabled; enable with \
-                     `prost-protovalidate = {{ features = [\"cel\"] }}`"
+                     `prost-protovalidate = {{ features = [\"cel\"] }}`",
+                    fdesc.full_name()
                 ),
             });
         }
@@ -726,6 +744,7 @@ impl Builder {
                 &rule_message,
                 None,
                 Some(extension_value),
+                &StaticType::of_field_value(fdesc, nested),
             )?;
             for prog in &mut compiled {
                 prog.extension_element = Some(ext_element.clone());
@@ -1254,34 +1273,6 @@ fn rule_id_aliases(rule_prefix: &str, nested_field_name: &str) -> Vec<String> {
         .collect()
 }
 
-fn has_unknown_fields_recursive(message: &DynamicMessage) -> bool {
-    if message.unknown_fields().next().is_some() {
-        return true;
-    }
-
-    for (_, value) in message.fields() {
-        if value_contains_unknown_fields(value) {
-            return true;
-        }
-    }
-    for (_, value) in message.extensions() {
-        if value_contains_unknown_fields(value) {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn value_contains_unknown_fields(value: &Value) -> bool {
-    match value {
-        Value::Message(message) => has_unknown_fields_recursive(message),
-        Value::List(values) => values.iter().any(value_contains_unknown_fields),
-        Value::Map(values) => values.values().any(value_contains_unknown_fields),
-        _ => false,
-    }
-}
-
 #[cfg(feature = "cel")]
 fn extension_path_element(
     ext: &ExtensionDescriptor,
@@ -1321,7 +1312,6 @@ fn decode_predefined_from_extension(
 }
 
 #[cfg(feature = "cel")]
-#[allow(clippy::similar_names)]
 fn compile_predefined_rule_programs(
     rules: &[prost_protovalidate_types::Rule],
     rule_type_name: &str,
@@ -1329,40 +1319,32 @@ fn compile_predefined_rule_programs(
     rules_message: &DynamicMessage,
     rule_descriptor: Option<&FieldDescriptor>,
     rule_value: Option<&Value>,
+    this: &StaticType,
 ) -> Result<Vec<CelRuleProgram>, CompilationError> {
-    // Use just the rule type name as the path prefix; the extension element
-    // will be appended to the violation's proto path separately.
-    let mut programs = Vec::with_capacity(rules.len());
-    for rule in rules {
-        let expr = rule.expression.clone().ok_or_else(|| CompilationError {
-            cause: format!(
-                "missing CEL expression in `{rule_type_name}.{rule_field_name}` predefined rule"
-            ),
-        })?;
-        let program = cel::Program::compile(&expr).map_err(|e| CompilationError {
-            cause: format!("failed to compile CEL rule `{expr}`: {e}"),
-        })?;
-        let this_presence_paths = super::evaluator::cel::collect_has_paths(&program, "this");
-        let rules_presence_paths = super::evaluator::cel::collect_has_paths(&program, "rules");
-        let rule_presence_paths = super::evaluator::cel::collect_has_paths(&program, "rule");
-        let references_now = super::evaluator::cel::program_references_ident(&program, "now");
-        programs.push(CelRuleProgram {
-            rule_id: rule.id.clone().unwrap_or_else(|| expr.clone()),
-            message: rule.message.clone(),
-            rule_path: rule_type_name.to_string(),
-            program,
-            rules_message: Some(rules_message.clone()),
-            rule_descriptor: rule_descriptor.cloned(),
-            rule_value: rule_value.cloned(),
-            extension_element: None,
-            violation_mode: CelViolationMode::Field,
-            this_presence_paths,
-            rules_presence_paths,
-            rule_presence_paths,
-            references_now,
-        });
-    }
-    Ok(programs)
+    rules
+        .iter()
+        .map(|rule| {
+            let expr = rule.expression.clone().ok_or_else(|| CompilationError {
+                cause: format!(
+                    "missing CEL expression in `{rule_type_name}.{rule_field_name}` predefined rule"
+                ),
+            })?;
+            // The rule type name alone is the path prefix; the extension
+            // element is appended to the violation's proto path separately.
+            let mut program = CelRuleProgram::compile(
+                expr,
+                rule.id.clone(),
+                rule.message.clone(),
+                rule_type_name.to_string(),
+                CelViolationMode::Field,
+                this,
+            )?;
+            program.rules_message = Some(rules_message.clone());
+            program.rule_descriptor = rule_descriptor.cloned();
+            program.rule_value = rule_value.cloned();
+            Ok(program)
+        })
+        .collect()
 }
 
 #[cfg(test)]

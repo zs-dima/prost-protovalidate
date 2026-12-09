@@ -627,9 +627,32 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::{
-        IpVersion, hex_digit_value, is_host_and_port, is_ip_prefix, is_tuuid, is_ulid, is_uri,
-        is_uri_ref, is_valid_reg_name_utf8, is_valid_zone_id, pct_decode_bytes, strip_ipv6_zone_id,
+        IpVersion, hex_digit_value, is_host_and_port, is_hostname, is_ip_prefix, is_tuuid, is_ulid,
+        is_uri, is_uri_ref, is_valid_http_header_name_strict, is_valid_reg_name_utf8,
+        is_valid_zone_id, pct_decode_bytes, strip_ipv6_zone_id,
     };
+
+    #[test]
+    fn hostname_length_limit_excludes_trailing_dot() {
+        let label = "a".repeat(63);
+        let at_limit = format!("{label}.{label}.{label}.{}", "a".repeat(61));
+        assert_eq!(at_limit.len(), 253);
+        assert!(is_hostname(&at_limit));
+        assert!(is_hostname(&format!("{at_limit}.")));
+
+        let over_limit = format!("{label}.{label}.{label}.{}", "a".repeat(62));
+        assert!(!is_hostname(&over_limit));
+        assert!(!is_hostname(&format!("{over_limit}.")));
+    }
+
+    #[test]
+    fn strict_header_name_accepts_token_chars_only() {
+        assert!(is_valid_http_header_name_strict("aZ09!#$%&'*+-.^_`|~"));
+        assert!(is_valid_http_header_name_strict(":path"));
+        // `,` sits between `+` and `-` in ASCII; a `+-.` regex range would accept it.
+        assert!(!is_valid_http_header_name_strict("foo,bar"));
+        assert!(!is_valid_http_header_name_strict("foo/bar"));
+    }
 
     #[test]
     fn uri_ref_rejects_invalid_sequences() {

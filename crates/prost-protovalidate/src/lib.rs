@@ -64,8 +64,9 @@
 //! | [`ValidationError`] | One or more constraint violations detected |
 //! | [`CompilationError`] | A CEL expression or constraint definition failed to parse |
 //! | [`RuntimeError`] | An unexpected failure during evaluation |
+//! | [`LimitExceededError`] | The message exceeds a configured limit, such as `ValidatorOption::CelIterationLimit` |
 //!
-//! All three are unified under [`Error`].
+//! All four are unified under [`Error`].
 //!
 //! # Re-exported types
 //!
@@ -106,7 +107,7 @@ pub use regex;
 
 #[cfg(feature = "reflect")]
 pub use config::{Filter, ValidationOption, ValidatorOption};
-pub use error::{CompilationError, Error, RuntimeError, ValidationError};
+pub use error::{CompilationError, Error, LimitExceededError, RuntimeError, ValidationError};
 #[cfg(feature = "reflect")]
 pub use validator::{Validator, validate};
 pub use violation::Violation;

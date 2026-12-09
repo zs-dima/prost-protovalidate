@@ -1,22 +1,64 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
 
 use cel::common::ast::{EntryExpr, Expr, IdedExpr, operators};
-use cel::extractors::{Arguments, This};
+use cel::extensions::Strings;
+use cel::extractors::This;
 use cel::objects::Key as CelKey;
 use cel::{
-    Context, ExecutionError as CelExecutionError, FunctionContext, Program, Value as CelValue,
+    Context, DeclarationError, Env, ExecutionError as CelExecutionError, Program, RuntimeOptions,
+    Value as CelValue,
 };
 use chrono::{FixedOffset, Utc};
 use prost_reflect::{DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage};
 use prost_types::Timestamp;
 
 use crate::config::ValidationConfig;
-use crate::error::{CompilationError, Error, RuntimeError, ValidationError};
+use crate::error::{CompilationError, Error, LimitExceededError, RuntimeError, ValidationError};
 use crate::violation::Violation;
 
+use super::cel_check::{self, StaticType};
 use super::{Evaluator, MessageEvaluator};
-use crate::formats;
+
+/// What Go's `strconv.IsPrint` accepts beyond ASCII: letters, marks,
+/// numbers, punctuation and symbols.
+static GO_PRINTABLE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"^[\p{L}\p{M}\p{N}\p{P}\p{S}]$").expect("the pattern is valid")
+});
+
+/// `text` quoted as Go's `%q` writes it. Upstream builds the default
+/// violation message with that verb; Rust's `{:?}` escapes control and
+/// format characters differently (`\u{1}` for Go's `\x01`).
+fn go_quote(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    let mut utf8 = [0u8; 4];
+    for c in text.chars() {
+        let code = u32::from(c);
+        // Writing to a `String` cannot fail.
+        let _ = match c {
+            '"' => out.write_str("\\\""),
+            '\\' => out.write_str("\\\\"),
+            '\u{07}' => out.write_str("\\a"),
+            '\u{08}' => out.write_str("\\b"),
+            '\u{0c}' => out.write_str("\\f"),
+            '\n' => out.write_str("\\n"),
+            '\r' => out.write_str("\\r"),
+            '\t' => out.write_str("\\t"),
+            '\u{0b}' => out.write_str("\\v"),
+            ' '..='~' => out.write_char(c),
+            _ if code < 0x80 => write!(out, "\\x{code:02x}"),
+            _ if GO_PRINTABLE.is_match(c.encode_utf8(&mut utf8)) => out.write_char(c),
+            _ if code < 0x1_0000 => write!(out, "\\u{code:04x}"),
+            _ => write!(out, "\\U{code:08x}"),
+        };
+    }
+    out.push('"');
+    out
+}
 
 /// Dotted field paths used by `has(...)` in a compiled CEL program, rooted at
 /// a specific top-level binding (`this`, `rules`, or `rule`).
@@ -34,7 +76,7 @@ pub(crate) type PresencePaths = HashSet<Vec<String>>;
 /// identifier (comprehension variables, dynamic operands, unknown roots) are
 /// ignored — those code paths fall through to the default-value branch when
 /// reflecting messages, which is the safe choice.
-pub(crate) fn collect_has_paths(program: &Program, binding: &str) -> PresencePaths {
+fn collect_has_paths(program: &Program, binding: &str) -> PresencePaths {
     let mut paths = PresencePaths::new();
     walk_expr_for_has(program.expression(), binding, &mut paths);
     paths
@@ -100,53 +142,6 @@ fn walk_expr_for_has(ided: &IdedExpr, binding: &str, paths: &mut PresencePaths) 
     }
 }
 
-/// Returns `true` if the compiled CEL program's AST contains any bare
-/// identifier matching `name` (e.g. `now`, `this`). Used to skip context
-/// bindings the program never references so we don't pay their cost
-/// per-evaluation. Conservative: any structural match counts, even if the
-/// expression containing the identifier is unreachable at runtime.
-pub(crate) fn program_references_ident(program: &Program, name: &str) -> bool {
-    expr_references_ident(program.expression(), name)
-}
-
-fn expr_references_ident(ided: &IdedExpr, name: &str) -> bool {
-    match &ided.expr {
-        Expr::Ident(n) => n == name,
-        Expr::Select(s) => expr_references_ident(&s.operand, name),
-        Expr::Call(c) => {
-            c.target
-                .as_ref()
-                .is_some_and(|t| expr_references_ident(t, name))
-                || c.args.iter().any(|a| expr_references_ident(a, name))
-        }
-        Expr::Comprehension(c) => {
-            // The comprehension's iteration variable can shadow `name`. To
-            // keep the analysis simple and conservative, we still descend
-            // into all subexpressions and flag a match — false positives
-            // only cost a cheap binding, not correctness.
-            expr_references_ident(&c.iter_range, name)
-                || expr_references_ident(&c.accu_init, name)
-                || expr_references_ident(&c.loop_cond, name)
-                || expr_references_ident(&c.loop_step, name)
-                || expr_references_ident(&c.result, name)
-        }
-        Expr::List(l) => l.elements.iter().any(|e| expr_references_ident(e, name)),
-        Expr::Map(m) => m.entries.iter().any(|entry| match &entry.expr {
-            EntryExpr::MapEntry(me) => {
-                expr_references_ident(&me.key, name) || expr_references_ident(&me.value, name)
-            }
-            EntryExpr::StructField(sf) => expr_references_ident(&sf.value, name),
-        }),
-        Expr::Struct(s) => s.entries.iter().any(|entry| match &entry.expr {
-            EntryExpr::MapEntry(me) => {
-                expr_references_ident(&me.key, name) || expr_references_ident(&me.value, name)
-            }
-            EntryExpr::StructField(sf) => expr_references_ident(&sf.value, name),
-        }),
-        Expr::Unspecified | Expr::Literal(_) => false,
-    }
-}
-
 /// Climbs a chain of non-test `Select`s starting at `operand` until it hits
 /// an `Ident` matching `target_binding`, building the dotted path from root to
 /// `leaf`. Index operations (`x[i]`, `x[?i]`) are stepped over without adding
@@ -182,19 +177,20 @@ fn extract_select_path(
     }
 }
 
-/// Controls how violations are generated for different CEL rule contexts.
+/// Where a CEL rule is declared; decides whether its violations carry a
+/// rule path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CelViolationMode {
-    /// Standard field-level: include message and rule path.
+    /// Field-level rule: rule path and rule metadata.
     Field,
-    /// Message-level `cel` rules: only emit `constraint_id` (no message, no rule path).
-    MessageRule,
-    /// Message-level `cel_expression`: emit `constraint_id` and computed message, no rule path.
-    MessageExpression,
+    /// Message-level `cel` or `cel_expression`: no rule path.
+    Message,
 }
 
 pub(crate) struct CelRuleProgram {
     pub rule_id: String,
+    /// The CEL source text.
+    pub expression: String,
     pub message: Option<String>,
     pub rule_path: String,
     pub program: Program,
@@ -225,6 +221,53 @@ pub(crate) struct CelRuleProgram {
 }
 
 impl CelRuleProgram {
+    /// Compile `expression` in the validator environment and check it
+    /// against the type of `this`. `rule_id` defaults to the expression.
+    /// The fields only predefined rules carry (`rules_message`,
+    /// `rule_descriptor`, `rule_value`, `extension_element`) start empty.
+    pub(crate) fn compile(
+        expression: String,
+        rule_id: Option<String>,
+        message: Option<String>,
+        rule_path: String,
+        violation_mode: CelViolationMode,
+        this: &StaticType,
+    ) -> Result<Self, CompilationError> {
+        // `Env::compile`, not `Program::compile`: the latter expands the
+        // standard macros only and would miss those of an added library.
+        let program = DEFAULT_ENV
+            .compile(&expression)
+            .map_err(|err| err.to_string())
+            .and_then(|program| {
+                cel_check::check(program.expression(), this, &DEFAULT_ENV).map(|()| program)
+            })
+            .map_err(|cause| CompilationError {
+                cause: format!("failed to compile CEL expression `{expression}`: {cause}"),
+            })?;
+        Ok(Self {
+            rule_id: rule_id.unwrap_or_else(|| expression.clone()),
+            this_presence_paths: collect_has_paths(&program, "this"),
+            rules_presence_paths: collect_has_paths(&program, "rules"),
+            rule_presence_paths: collect_has_paths(&program, "rule"),
+            references_now: program.references().has_variable("now"),
+            expression,
+            message,
+            rule_path,
+            program,
+            rules_message: None,
+            rule_descriptor: None,
+            rule_value: None,
+            extension_element: None,
+            violation_mode,
+        })
+    }
+
+    /// The message for a rule that evaluated to `false` and carries no
+    /// message of its own.
+    fn returned_false(&self) -> String {
+        format!("{} returned false", go_quote(&self.expression))
+    }
+
     fn evaluate_message_with_this(
         &self,
         msg: &DynamicMessage,
@@ -248,10 +291,9 @@ impl CelRuleProgram {
         this: CelValue,
         cfg: &ValidationConfig,
     ) -> Result<Option<Violation>, Error> {
-        // Per-evaluation variables go into a child scope of the shared base
-        // context, so the ~40 builtin and custom function registrations are
-        // paid once per process instead of once per program execution.
-        let mut ctx = BASE_CONTEXT.new_inner_scope();
+        // Per-evaluation variables go into a child scope of the validator's
+        // context, so its declarations are paid once, not per execution.
+        let mut ctx = cfg.cel_context.new_inner_scope();
         ctx.add_variable_from_value("this", this);
 
         if self.references_now {
@@ -270,64 +312,56 @@ impl CelRuleProgram {
             ctx.add_variable_from_value("rules", rules_cel);
         }
 
-        let value = self.program.execute(&ctx).map_err(|e| RuntimeError {
-            cause: format!("failed to execute CEL rule `{}`: {e}", self.rule_id),
+        let value = self.program.execute(&ctx).map_err(|err| match err {
+            CelExecutionError::IterationBudgetExceeded { limit } => {
+                Error::from(LimitExceededError {
+                    cause: format!(
+                        "CEL rule `{}` exceeded the limit of {limit} comprehension iterations",
+                        self.rule_id
+                    ),
+                })
+            }
+            err => RuntimeError {
+                cause: format!("failed to execute CEL rule `{}`: {err}", self.rule_id),
+            }
+            .into(),
         })?;
 
-        match value {
-            CelValue::Bool(true) => Ok(None),
-            CelValue::Bool(false) => match self.violation_mode {
-                CelViolationMode::MessageRule => Ok(Some(
-                    Violation::new("", self.rule_id.clone(), "").without_rule_path(),
-                )),
-                CelViolationMode::MessageExpression => {
-                    let message = format!("\"{}\" returned false", self.rule_id);
-                    Ok(Some(
-                        Violation::new("", self.rule_id.clone(), message).without_rule_path(),
-                    ))
+        let returned = match value {
+            CelValue::Bool(true) => return Ok(None),
+            CelValue::Bool(false) => None,
+            CelValue::String(text) if text.is_empty() => return Ok(None),
+            CelValue::String(text) => Some(text.as_ref().clone()),
+            other => {
+                return Err(RuntimeError {
+                    cause: format!(
+                        "CEL rule `{}` returned unsupported type `{}` (expected bool or string)",
+                        self.rule_id,
+                        other.type_of(),
+                    ),
                 }
-                CelViolationMode::Field => {
-                    let message = self.message.clone().unwrap_or_default();
-                    Ok(Some(
-                        self.with_rule_metadata(
-                            Violation::new("", self.rule_id.clone(), message)
-                                .with_rule_path(self.rule_path.clone()),
-                        ),
-                    ))
-                }
-            },
-            CelValue::String(msg) => {
-                let msg = msg.as_ref().clone();
-                if msg.is_empty() {
-                    Ok(None)
-                } else {
-                    match self.violation_mode {
-                        CelViolationMode::MessageRule => Ok(Some(
-                            Violation::new("", self.rule_id.clone(), "").without_rule_path(),
-                        )),
-                        CelViolationMode::MessageExpression => Ok(Some(
-                            Violation::new("", self.rule_id.clone(), msg).without_rule_path(),
-                        )),
-                        CelViolationMode::Field => {
-                            let message = self.message.clone().unwrap_or(msg);
-                            Ok(Some(
-                                self.with_rule_metadata(
-                                    Violation::new("", self.rule_id.clone(), message)
-                                        .with_rule_path(self.rule_path.clone()),
-                                ),
-                            ))
-                        }
-                    }
-                }
+                .into());
             }
-            other => Err(RuntimeError {
-                cause: format!(
-                    "CEL rule `{}` returned unsupported type `{}` (expected bool or string)",
-                    self.rule_id,
-                    other.type_of(),
-                ),
+        };
+        Ok(Some(self.violation(returned)))
+    }
+
+    /// The violation of a failed rule. `validate.proto` defines its message:
+    /// the rule's `message` when non-empty, else the string the expression
+    /// returned, else `"<expression>" returned false`.
+    fn violation(&self, returned: Option<String>) -> Violation {
+        let message = self
+            .message
+            .clone()
+            .filter(|message| !message.is_empty())
+            .or(returned)
+            .unwrap_or_else(|| self.returned_false());
+        let violation = Violation::new("", self.rule_id.clone(), message);
+        match self.violation_mode {
+            CelViolationMode::Field => {
+                self.with_rule_metadata(violation.with_rule_path(self.rule_path.clone()))
             }
-            .into()),
+            CelViolationMode::Message => violation.without_rule_path(),
         }
     }
 
@@ -345,77 +379,78 @@ impl CelRuleProgram {
     }
 }
 
-/// Shared root context: CEL builtins plus the protovalidate function set.
-/// Evaluations bind their variables (`this`, `now`, `rule`, `rules`) in a
-/// child scope; none of these exist in the root, so lookup semantics match a
-/// freshly built context.
-static BASE_CONTEXT: LazyLock<Context<'static>> = LazyLock::new(build_cel_context);
+/// Root CEL context of a validator: its environment plus `unique` and
+/// `getField`. Evaluations bind their variables (`this`, `now`, `rule`,
+/// `rules`) in a child scope; none of these exist in the root.
+pub(crate) type CelContext = Context<'static, 'static>;
 
-fn build_cel_context() -> Context<'static> {
-    let mut ctx = Context::default();
-    register_protovalidate_functions(&mut ctx);
-    ctx
-}
+/// Comprehension iterations one rule evaluation may perform unless
+/// `ValidatorOption::CelIterationLimit` says otherwise. It bounds
+/// iterations, not time: a function called in a comprehension counts once
+/// whatever it scans. `this.all(x, x in this)` over 40 000 elements is
+/// 40 000 iterations and took 5.6 s (2026-12-09).
+pub(crate) const DEFAULT_ITERATION_LIMIT: Option<NonZeroU64> = NonZeroU64::new(1_000_000);
 
-fn register_protovalidate_functions(ctx: &mut Context<'_>) {
-    // Override the built-in `int` to also handle Timestamp → seconds since epoch.
-    ctx.add_function("int", cel_int);
-    ctx.add_function("unique", cel_unique);
-    ctx.add_function("getField", cel_get_field);
-    ctx.add_function("isNan", cel_is_nan);
-    ctx.add_function("isInf", cel_is_inf);
-    ctx.add_function("isHostname", cel_is_hostname);
-    ctx.add_function("isEmail", cel_is_email);
-    ctx.add_function("isIp", cel_is_ip);
-    ctx.add_function("isIpPrefix", cel_is_ip_prefix);
-    ctx.add_function("isUri", cel_is_uri);
-    ctx.add_function("isUriRef", cel_is_uri_ref);
-    ctx.add_function("isHostAndPort", cel_is_host_and_port);
-    ctx.add_function("startsWith", cel_starts_with);
-    ctx.add_function("endsWith", cel_ends_with);
-    ctx.add_function("format", cel_format);
-}
+const DECLARATIONS_FIT: &str = "protovalidate CEL declarations fit the cel standard library";
 
-/// Override of the built-in CEL `int()` function to add `Timestamp → i64` conversion
-/// (seconds since Unix epoch), which the upstream `cel` crate does not support.
-fn cel_int(
-    ftx: &FunctionContext<'_, '_>,
-    This(this): This<CelValue>,
-) -> Result<CelValue, CelExecutionError> {
-    match this {
-        CelValue::Timestamp(ts) => Ok(CelValue::Int(ts.timestamp())),
-        CelValue::String(v) => v
-            .parse::<i64>()
-            .map(CelValue::Int)
-            .map_err(|e| ftx.error(format!("string parse error: {e}"))),
-        CelValue::Float(v) => {
-            #[allow(clippy::cast_precision_loss)] // Boundary check; precision loss is acceptable.
-            if v > i64::MAX as f64 || v < i64::MIN as f64 {
-                return Err(ftx.error("integer overflow"));
-            }
-            #[allow(clippy::cast_possible_truncation)] // Truncating float to int is intentional.
-            Ok(CelValue::Int(v as i64))
-        }
-        CelValue::Int(v) => Ok(CelValue::Int(v)),
-        CelValue::UInt(v) => Ok(CelValue::Int(
-            v.try_into().map_err(|_| ftx.error("integer overflow"))?,
-        )),
-        v => Err(ftx.error(format!("cannot convert {v:?} to int"))),
+/// The environment with the default iteration limit. Rules are compiled and
+/// checked against it: the limit is the only thing another validator's
+/// environment changes, and neither step reads it.
+pub(super) static DEFAULT_ENV: LazyLock<Arc<Env>> =
+    LazyLock::new(|| Arc::new(declare_cel_env(DEFAULT_ITERATION_LIMIT).expect(DECLARATIONS_FIT)));
+
+static DEFAULT_CONTEXT: LazyLock<Arc<CelContext>> =
+    LazyLock::new(|| Arc::new(build_cel_context(DEFAULT_ITERATION_LIMIT)));
+
+/// The context for `iteration_limit` (`None`: unlimited). Validators with
+/// the default limit share one context.
+pub(crate) fn cel_context(iteration_limit: Option<NonZeroU64>) -> Arc<CelContext> {
+    if iteration_limit == DEFAULT_ITERATION_LIMIT {
+        Arc::clone(&DEFAULT_CONTEXT)
+    } else {
+        Arc::new(build_cel_context(iteration_limit))
     }
 }
 
-fn call_args_without_this<'a>(
-    ftx: &FunctionContext<'_, '_>,
-    args: &'a [CelValue],
-) -> Result<&'a [CelValue], CelExecutionError> {
-    if ftx.this.is_some() {
-        return Ok(args);
-    }
+/// Panics only if a declaration conflicts with the `cel` standard library;
+/// every test that evaluates CEL would hit it.
+fn build_cel_context(iteration_limit: Option<NonZeroU64>) -> CelContext {
+    declare_cel_context(iteration_limit).expect(DECLARATIONS_FIT)
+}
 
-    if args.is_empty() {
-        return Err(CelExecutionError::NoSuchOverload);
-    }
-    Ok(&args[1..])
+fn declare_cel_context(
+    iteration_limit: Option<NonZeroU64>,
+) -> Result<CelContext, DeclarationError> {
+    let env = if iteration_limit == DEFAULT_ITERATION_LIMIT {
+        Arc::clone(&DEFAULT_ENV)
+    } else {
+        Arc::new(declare_cel_env(iteration_limit)?)
+    };
+    // These two take any list or map, which a typed overload does not express.
+    let mut ctx = Context::with_env(env);
+    ctx.add_function("unique", cel_unique)?;
+    ctx.add_function("getField", cel_get_field)?;
+    Ok(ctx)
+}
+
+/// The standard library, the strings extension, the protovalidate member
+/// functions and the iteration limit.
+fn declare_cel_env(iteration_limit: Option<NonZeroU64>) -> Result<Env, DeclarationError> {
+    let mut env = Env::stdlib();
+    // The reference implementation enables the strings extension, `format`
+    // included (protovalidate-go, `ext.Strings`).
+    env.add_library(Strings::default())?;
+    overloads::declare(&mut env)?;
+    // `cel` reads zero as "no limit".
+    env.set_options(
+        RuntimeOptions::default().with_max_iterations(iteration_limit.map_or(0, NonZeroU64::get)),
+    );
+    Ok(env)
+}
+
+/// The error for a call whose arguments no overload of `function` accepts.
+fn no_overload(function: &str) -> CelExecutionError {
+    CelExecutionError::no_such_overload(function, Vec::new())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -442,13 +477,13 @@ fn unique_key(value: &CelValue) -> Option<UniqueKey> {
 
 fn cel_unique(This(this): This<CelValue>) -> Result<bool, CelExecutionError> {
     let CelValue::List(values) = this else {
-        return Err(CelExecutionError::NoSuchOverload);
+        return Err(no_overload("unique"));
     };
 
     let mut seen = HashSet::with_capacity(values.len());
     for value in values.iter() {
         let Some(key) = unique_key(value) else {
-            return Err(CelExecutionError::NoSuchOverload);
+            return Err(no_overload("unique"));
         };
         if !seen.insert(key) {
             return Ok(false);
@@ -463,203 +498,131 @@ fn cel_get_field(
     field_name: Arc<String>,
 ) -> Result<CelValue, CelExecutionError> {
     let CelValue::Map(map) = this else {
-        return Err(CelExecutionError::NoSuchOverload);
+        return Err(no_overload("getField"));
     };
     map.get(&CelKey::String(Arc::clone(&field_name)))
         .cloned()
         .ok_or_else(|| CelExecutionError::no_such_key(field_name.as_ref()))
 }
 
-fn cel_is_nan(
-    ftx: &FunctionContext<'_, '_>,
-    This(value): This<f64>,
-    Arguments(args): Arguments,
-) -> Result<bool, CelExecutionError> {
-    let tail = call_args_without_this(ftx, args.as_slice())?;
-    if !tail.is_empty() {
-        return Err(CelExecutionError::NoSuchOverload);
+/// The protovalidate member functions as typed overloads: `cel_check` reads
+/// the declarations to reject a receiver of the wrong type.
+mod overloads {
+    // `cel::add_member_overload!` passes every argument by reference.
+    #![allow(clippy::trivially_copy_pass_by_ref)]
+
+    use cel::common::types::{CelBool, CelBytes, CelDouble, CelInt, CelString};
+    use cel::{DeclarationError, Env};
+
+    use crate::formats;
+
+    #[rustfmt::skip]
+    pub(super) fn declare(env: &mut Env) -> Result<(), DeclarationError> {
+        // protovalidate extends these standard string functions to bytes.
+        cel::add_member_overload!(env, fn bytes_contains: (CelBytes, CelBytes) -> CelBool, name = "contains")?;
+        cel::add_member_overload!(env, fn bytes_starts_with: (CelBytes, CelBytes) -> CelBool, name = "startsWith")?;
+        cel::add_member_overload!(env, fn bytes_ends_with: (CelBytes, CelBytes) -> CelBool, name = "endsWith")?;
+        cel::add_member_overload!(env, fn is_nan: (CelDouble) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_inf: (CelDouble) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_inf_sign: (CelDouble, CelInt) -> CelBool, name = "isInf")?;
+        cel::add_member_overload!(env, fn is_hostname: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_email: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_ip: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_ip_version: (CelString, CelInt) -> CelBool, name = "isIp")?;
+        cel::add_member_overload!(env, fn is_ip_prefix: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_ip_prefix_version: (CelString, CelInt) -> CelBool, name = "isIpPrefix")?;
+        cel::add_member_overload!(env, fn is_ip_prefix_strict: (CelString, CelBool) -> CelBool, name = "isIpPrefix")?;
+        cel::add_member_overload!(env, fn is_ip_prefix_version_strict: (CelString, CelInt, CelBool) -> CelBool, name = "isIpPrefix")?;
+        cel::add_member_overload!(env, fn is_uri: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_uri_ref: (CelString) -> CelBool)?;
+        cel::add_member_overload!(env, fn is_host_and_port: (CelString, CelBool) -> CelBool)?;
+        Ok(())
     }
-    Ok(value.is_nan())
-}
 
-fn cel_is_inf(
-    ftx: &FunctionContext<'_, '_>,
-    This(value): This<f64>,
-    Arguments(args): Arguments,
-) -> Result<bool, CelExecutionError> {
-    let tail = call_args_without_this(ftx, args.as_slice())?;
-    let sign = match tail {
-        [] => 0,
-        [CelValue::Int(sign)] => *sign,
-        _ => return Err(CelExecutionError::NoSuchOverload),
-    };
-
-    Ok(value.is_infinite()
-        && (sign == 0
-            || (sign > 0 && value.is_sign_positive())
-            || (sign < 0 && value.is_sign_negative())))
-}
-
-fn cel_is_hostname(This(value): This<Arc<String>>) -> bool {
-    formats::is_hostname(value.as_ref())
-}
-
-fn cel_is_email(This(value): This<Arc<String>>) -> bool {
-    formats::is_email(value.as_ref())
-}
-
-fn cel_is_ip(
-    ftx: &FunctionContext<'_, '_>,
-    This(value): This<Arc<String>>,
-    Arguments(args): Arguments,
-) -> Result<bool, CelExecutionError> {
-    let tail = call_args_without_this(ftx, args.as_slice())?;
-    match tail {
-        [] => Ok(formats::is_ip_with_version(value.as_ref(), 0)),
-        [CelValue::Int(version)] => Ok(formats::is_ip_with_version(value.as_ref(), *version)),
-        _ => Err(CelExecutionError::NoSuchOverload),
+    /// Every value contains the empty sequence, as for strings.
+    fn bytes_contains(this: &CelBytes<'_>, needle: &CelBytes<'_>) -> CelBool {
+        let (haystack, needle) = (this.inner(), needle.inner());
+        CelBool::from(needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle))
     }
-}
 
-fn cel_is_ip_prefix(
-    ftx: &FunctionContext<'_, '_>,
-    This(value): This<Arc<String>>,
-    Arguments(args): Arguments,
-) -> Result<bool, CelExecutionError> {
-    let tail = call_args_without_this(ftx, args.as_slice())?;
-    match tail {
-        [] => Ok(formats::is_ip_prefix_with_options(value.as_ref(), 0, false)),
-        [CelValue::Int(version)] => Ok(formats::is_ip_prefix_with_options(
-            value.as_ref(),
-            *version,
-            false,
-        )),
-        [CelValue::Bool(strict)] => Ok(formats::is_ip_prefix_with_options(
-            value.as_ref(),
+    fn bytes_starts_with(this: &CelBytes<'_>, prefix: &CelBytes<'_>) -> CelBool {
+        CelBool::from(this.inner().starts_with(prefix.inner()))
+    }
+
+    fn bytes_ends_with(this: &CelBytes<'_>, suffix: &CelBytes<'_>) -> CelBool {
+        CelBool::from(this.inner().ends_with(suffix.inner()))
+    }
+
+    fn is_nan(this: &CelDouble) -> CelBool {
+        CelBool::from(this.inner().is_nan())
+    }
+
+    fn is_inf(this: &CelDouble) -> CelBool {
+        CelBool::from(this.inner().is_infinite())
+    }
+
+    /// A positive `sign` asks for +∞, a negative one for -∞, zero for either.
+    fn is_inf_sign(this: &CelDouble, sign: &CelInt) -> CelBool {
+        let (value, sign) = (*this.inner(), *sign.inner());
+        CelBool::from(value.is_infinite() && (sign == 0 || (sign > 0) == value.is_sign_positive()))
+    }
+
+    fn is_hostname(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_hostname(this.inner()))
+    }
+
+    fn is_email(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_email(this.inner()))
+    }
+
+    fn is_ip(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_ip_with_version(this.inner(), 0))
+    }
+
+    fn is_ip_version(this: &CelString<'_>, version: &CelInt) -> CelBool {
+        CelBool::from(formats::is_ip_with_version(this.inner(), *version.inner()))
+    }
+
+    fn is_ip_prefix(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_ip_prefix_with_options(this.inner(), 0, false))
+    }
+
+    fn is_ip_prefix_version(this: &CelString<'_>, version: &CelInt) -> CelBool {
+        let valid = formats::is_ip_prefix_with_options(this.inner(), *version.inner(), false);
+        CelBool::from(valid)
+    }
+
+    fn is_ip_prefix_strict(this: &CelString<'_>, strict: &CelBool) -> CelBool {
+        CelBool::from(formats::is_ip_prefix_with_options(
+            this.inner(),
             0,
-            *strict,
-        )),
-        [CelValue::Int(version), CelValue::Bool(strict)] => Ok(formats::is_ip_prefix_with_options(
-            value.as_ref(),
-            *version,
-            *strict,
-        )),
-        _ => Err(CelExecutionError::NoSuchOverload),
+            *strict.inner(),
+        ))
     }
-}
 
-fn cel_is_uri(This(value): This<Arc<String>>) -> bool {
-    formats::is_uri(value.as_ref())
-}
-
-fn cel_is_uri_ref(This(value): This<Arc<String>>) -> bool {
-    formats::is_uri_ref(value.as_ref())
-}
-
-fn cel_is_host_and_port(This(value): This<Arc<String>>, port_required: bool) -> bool {
-    formats::is_host_and_port(value.as_ref(), port_required)
-}
-
-fn cel_starts_with(
-    This(this): This<CelValue>,
-    prefix: CelValue,
-) -> Result<bool, CelExecutionError> {
-    match (this, prefix) {
-        (CelValue::String(value), CelValue::String(prefix)) => {
-            Ok(value.starts_with(prefix.as_ref()))
-        }
-        (CelValue::Bytes(value), CelValue::Bytes(prefix)) => {
-            Ok(value.starts_with(prefix.as_slice()))
-        }
-        _ => Err(CelExecutionError::NoSuchOverload),
+    fn is_ip_prefix_version_strict(
+        this: &CelString<'_>,
+        version: &CelInt,
+        strict: &CelBool,
+    ) -> CelBool {
+        let valid =
+            formats::is_ip_prefix_with_options(this.inner(), *version.inner(), *strict.inner());
+        CelBool::from(valid)
     }
-}
 
-fn cel_ends_with(This(this): This<CelValue>, suffix: CelValue) -> Result<bool, CelExecutionError> {
-    match (this, suffix) {
-        (CelValue::String(value), CelValue::String(suffix)) => Ok(value.ends_with(suffix.as_ref())),
-        (CelValue::Bytes(value), CelValue::Bytes(suffix)) => Ok(value.ends_with(suffix.as_slice())),
-        _ => Err(CelExecutionError::NoSuchOverload),
+    fn is_uri(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_uri(this.inner()))
     }
-}
 
-/// CEL `string.format(\[args\])` — simple `%s`/`%d`/`%f`/`%e`/`%x` placeholder replacement.
-fn cel_format(
-    This(this): This<CelValue>,
-    Arguments(args): Arguments,
-) -> Result<CelValue, CelExecutionError> {
-    let CelValue::String(template) = this else {
-        return Err(CelExecutionError::NoSuchOverload);
-    };
-    let arg_list: Vec<CelValue> = match args.first() {
-        Some(CelValue::List(list)) => list.as_ref().clone(),
-        _ => args.as_ref().clone(),
-    };
-    let mut result = String::new();
-    let mut arg_idx = 0;
-    let mut chars = template.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            if let Some(&spec) = chars.peek() {
-                chars.next();
-                if spec == '%' {
-                    result.push('%');
-                } else if arg_idx < arg_list.len() {
-                    let arg = &arg_list[arg_idx];
-                    arg_idx += 1;
-                    match spec {
-                        's' | 'e' | 'x' => result.push_str(&cel_value_to_string(arg)),
-                        'd' => match arg {
-                            CelValue::Int(v) => result.push_str(&v.to_string()),
-                            CelValue::UInt(v) => result.push_str(&v.to_string()),
-                            #[allow(clippy::cast_possible_truncation)]
-                            CelValue::Float(v) => result.push_str(&(*v as i64).to_string()),
-                            _ => result.push_str(&cel_value_to_string(arg)),
-                        },
-                        'f' => match arg {
-                            CelValue::Float(v) => {
-                                use std::fmt::Write;
-                                let _ = write!(result, "{v:.6}");
-                            }
-                            CelValue::Int(v) => {
-                                use std::fmt::Write;
-                                let _ = write!(result, "{v}.000000");
-                            }
-                            CelValue::UInt(v) => {
-                                use std::fmt::Write;
-                                let _ = write!(result, "{v}.000000");
-                            }
-                            _ => result.push_str(&cel_value_to_string(arg)),
-                        },
-                        _ => {
-                            result.push('%');
-                            result.push(spec);
-                        }
-                    }
-                } else {
-                    result.push('%');
-                    result.push(spec);
-                }
-            } else {
-                result.push('%');
-            }
-        } else {
-            result.push(ch);
-        }
+    fn is_uri_ref(this: &CelString<'_>) -> CelBool {
+        CelBool::from(formats::is_uri_ref(this.inner()))
     }
-    Ok(CelValue::String(Arc::new(result)))
-}
 
-fn cel_value_to_string(v: &CelValue) -> String {
-    match v {
-        CelValue::String(s) => s.as_ref().clone(),
-        CelValue::Int(n) => n.to_string(),
-        CelValue::UInt(n) => n.to_string(),
-        CelValue::Float(n) => format!("{n}"),
-        CelValue::Bool(b) => b.to_string(),
-        CelValue::Bytes(b) => String::from_utf8_lossy(b).to_string(),
-        CelValue::Null => "null".to_string(),
-        _ => format!("{v:?}"),
+    fn is_host_and_port(this: &CelString<'_>, port_required: &CelBool) -> CelBool {
+        CelBool::from(formats::is_host_and_port(
+            this.inner(),
+            *port_required.inner(),
+        ))
     }
 }
 
@@ -755,72 +718,37 @@ impl Evaluator for CelFieldEval {
     }
 }
 
-#[allow(clippy::similar_names)] // `rule_presence_paths` vs `rules_presence_paths` is the intended distinction.
 pub(crate) fn compile_programs(
     simple_exprs: &[String],
     rules: &[prost_protovalidate_types::Rule],
     path_prefix: &str,
-    simple_mode: CelViolationMode,
-    rule_mode: CelViolationMode,
+    mode: CelViolationMode,
+    this: &StaticType,
 ) -> Result<Vec<CelRuleProgram>, CompilationError> {
-    let mut out = Vec::with_capacity(simple_exprs.len() + rules.len());
-
-    for (idx, expr) in simple_exprs.iter().enumerate() {
-        let program = Program::compile(expr).map_err(|e| CompilationError {
-            cause: format!("failed to compile CEL expression `{expr}`: {e}"),
-        })?;
-        let this_presence_paths = collect_has_paths(&program, "this");
-        let rules_presence_paths = collect_has_paths(&program, "rules");
-        let rule_presence_paths = collect_has_paths(&program, "rule");
-        let references_now = program_references_ident(&program, "now");
-        out.push(CelRuleProgram {
-            rule_id: expr.clone(),
-            message: None,
-            rule_path: format!("{path_prefix}_expression[{idx}]"),
-            program,
-            rules_message: None,
-            rule_descriptor: None,
-            rule_value: None,
-            extension_element: None,
-            violation_mode: simple_mode,
-            this_presence_paths,
-            rules_presence_paths,
-            rule_presence_paths,
-            references_now,
-        });
-    }
-
-    for (idx, rule) in rules.iter().enumerate() {
+    let simple = simple_exprs.iter().enumerate().map(|(idx, expr)| {
+        CelRuleProgram::compile(
+            expr.clone(),
+            None,
+            None,
+            format!("{path_prefix}_expression[{idx}]"),
+            mode,
+            this,
+        )
+    });
+    let full = rules.iter().enumerate().map(|(idx, rule)| {
         let expr = rule.expression.clone().ok_or_else(|| CompilationError {
             cause: format!("missing CEL expression in `{path_prefix}` rule at index {idx}"),
         })?;
-
-        let program = Program::compile(&expr).map_err(|e| CompilationError {
-            cause: format!("failed to compile CEL rule `{expr}`: {e}"),
-        })?;
-        let this_presence_paths = collect_has_paths(&program, "this");
-        let rules_presence_paths = collect_has_paths(&program, "rules");
-        let rule_presence_paths = collect_has_paths(&program, "rule");
-        let references_now = program_references_ident(&program, "now");
-
-        out.push(CelRuleProgram {
-            rule_id: rule.id.clone().unwrap_or_else(|| expr.clone()),
-            message: rule.message.clone(),
-            rule_path: format!("{path_prefix}[{idx}]"),
-            program,
-            rules_message: None,
-            rule_descriptor: None,
-            rule_value: None,
-            extension_element: None,
-            violation_mode: rule_mode,
-            this_presence_paths,
-            rules_presence_paths,
-            rule_presence_paths,
-            references_now,
-        });
-    }
-
-    Ok(out)
+        CelRuleProgram::compile(
+            expr,
+            rule.id.clone(),
+            rule.message.clone(),
+            format!("{path_prefix}[{idx}]"),
+            mode,
+            this,
+        )
+    });
+    simple.chain(full).collect()
 }
 
 fn reflect_message_to_cel(
@@ -920,7 +848,9 @@ fn try_unwrap_well_known_message(msg: &DynamicMessage) -> Option<CelValue> {
             let nanos = msg
                 .get_field_by_name("nanos")
                 .map_or(0i32, |v| v.as_i32().unwrap_or(0));
-            let duration = chrono::TimeDelta::new(seconds, nanos.unsigned_abs())
+            // `seconds` and `nanos` carry the same sign.
+            let duration = chrono::TimeDelta::try_seconds(seconds)
+                .and_then(|d| d.checked_add(&chrono::TimeDelta::nanoseconds(i64::from(nanos))))
                 .unwrap_or(chrono::TimeDelta::zero());
             Some(CelValue::Duration(duration))
         }
@@ -1044,80 +974,33 @@ mod tests {
         PresencePaths::new()
     }
 
+    /// `now` is bound only for a program that reads it. A comprehension
+    /// variable of that name is not a read of the binding.
     #[test]
-    fn program_references_ident_detects_now_only_when_used() {
-        let with_now = Program::compile("now > timestamp('2020-01-01T00:00:00Z')")
-            .expect("`now > timestamp(...)` must compile");
-        assert!(program_references_ident(&with_now, "now"));
-
-        let without_now =
-            Program::compile("this.value > 0").expect("`this.value > 0` must compile");
-        assert!(!program_references_ident(&without_now, "now"));
-
-        // `now` referenced from inside a nested call/comprehension is still detected.
-        let nested =
-            Program::compile("[1, 2, 3].all(x, x > 0) && now > timestamp('2020-01-01T00:00:00Z')")
-                .expect("compound `all() && now > …` must compile");
-        assert!(program_references_ident(&nested, "now"));
-    }
-
-    #[test]
-    fn program_references_ident_detects_now_inside_has_select() {
-        // CEL's `has(x.field)` parses as `Select { test: true, operand: x,
-        // field }`. The walker must descend into the `Select` operand and
-        // flag the `Ident("now")` there. (Bare `has(now)` is rejected by
-        // the CEL parser as an invalid `has()` argument — the macro
-        // requires a field-select expression.)
-        let program = Program::compile("has(this.x) && now > timestamp('2020-01-01T00:00:00Z')")
-            .expect("`has(this.x) && now > …` must compile");
-        assert!(program_references_ident(&program, "now"));
-    }
-
-    #[test]
-    fn program_references_ident_detects_now_as_select_operand() {
-        // `now.getSeconds()` reaches `now` via `Select` (or method-call
-        // sugar). The walker's `Select` arm descends into the operand.
-        let program =
-            Program::compile("now.getSeconds() > 0").expect("`now.getSeconds()` must compile");
-        assert!(program_references_ident(&program, "now"));
-    }
-
-    #[test]
-    fn program_references_ident_walks_into_struct_and_map_literals() {
-        // `Map` literal: `{'k': now}`. The walker's `Map` arm descends
-        // into entry values.
-        let in_map = Program::compile("{'k': now}.size() > 0")
-            .expect("map literal containing `now` must compile");
-        assert!(program_references_ident(&in_map, "now"));
-
-        // `Map` literal that does NOT contain `now` — confirms the walker
-        // doesn't over-flag.
-        let no_now = Program::compile("{'k': this.value}.size() > 0")
-            .expect("map literal without `now` must compile");
-        assert!(!program_references_ident(&no_now, "now"));
-    }
-
-    #[test]
-    fn program_references_ident_conservative_on_comprehension_shadowing() {
-        // CEL allows arbitrary iteration-variable names. `[1, 2].all(now, …)`
-        // shadows the global `now` binding inside the body, so a fully-precise
-        // walker could return `false`. Our walker is conservative: it still
-        // descends into the body and returns `true`. False positives only
-        // cost a cheap context binding, not correctness — and the test pins
-        // the behaviour so a future "smarter" walker can't accidentally
-        // regress us into a missed-real-reference state.
-        let shadowed = Program::compile("[1, 2].all(now, now > 0)")
-            .expect("comprehension with `now` as iter-var must compile");
-        assert!(program_references_ident(&shadowed, "now"));
-    }
-
-    #[test]
-    fn program_references_ident_handles_multiple_occurrences() {
-        let twice = Program::compile(
-            "now > timestamp('2020-01-01T00:00:00Z') && now < timestamp('2030-01-01T00:00:00Z')",
-        )
-        .expect("compound `now > … && now < …` must compile");
-        assert!(program_references_ident(&twice, "now"));
+    fn references_now_only_when_the_binding_is_read() {
+        for (expression, expected) in [
+            ("now > timestamp('2020-01-01T00:00:00Z')", true),
+            ("this > 0", false),
+            (
+                "[1, 2, 3].all(x, x > 0) && now > timestamp('2020-01-01T00:00:00Z')",
+                true,
+            ),
+            (
+                "has(this.x) && now > timestamp('2020-01-01T00:00:00Z')",
+                true,
+            ),
+            ("now.getSeconds() > 0", true),
+            ("{'k': now}.size() > 0", true),
+            ("{'k': this}.size() > 0", false),
+            ("[1, 2].all(now, now > 0)", false),
+            (
+                "[1, 2].all(now, now > 0) && now > timestamp('2020-01-01T00:00:00Z')",
+                true,
+            ),
+        ] {
+            let program = rule_program(expression, None, CelViolationMode::Field);
+            assert_eq!(program.references_now, expected, "{expression}");
+        }
     }
 
     #[test]
@@ -1180,7 +1063,7 @@ mod tests {
 
     #[test]
     fn go_compat_cel_helper_functions_are_available() {
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("f", f64::INFINITY);
 
         let unique = Program::compile("[1, 2, 2].unique()")
@@ -1215,15 +1098,29 @@ mod tests {
     }
 
     #[test]
+    fn contains_handles_empty_bytes_needle() {
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
+        for (expr, expected) in [
+            ("b'foo'.contains(b'')", true),
+            ("b''.contains(b'')", true),
+            ("b''.contains(b'foo')", false),
+            ("b'foo\\x00bar'.contains(b'\\x00bar')", true),
+            ("'foo'.contains('')", true),
+            ("b'ab'.startsWith(b'')", true),
+            ("b'ab'.endsWith(b'b')", true),
+        ] {
+            let got = Program::compile(expr)
+                .expect("program should compile")
+                .execute(&ctx)
+                .expect("execution should succeed");
+            assert_eq!(got, CelValue::Bool(expected), "{expr}");
+        }
+    }
+
+    #[test]
     fn compile_programs_covers_empty_success_and_compile_failures() {
-        let empty = compile_programs(
-            &[],
-            &[],
-            "cel",
-            CelViolationMode::Field,
-            CelViolationMode::Field,
-        )
-        .expect("empty compile should succeed");
+        let empty = compile_programs(&[], &[], "cel", CelViolationMode::Field, &StaticType::Dyn)
+            .expect("empty compile should succeed");
         assert!(empty.is_empty());
 
         let ok_rules = vec![
@@ -1243,7 +1140,7 @@ mod tests {
             &ok_rules,
             "cel",
             CelViolationMode::Field,
-            CelViolationMode::Field,
+            &StaticType::Dyn,
         )
         .expect("valid CEL rules compile");
         assert_eq!(compiled.len(), 2);
@@ -1259,7 +1156,7 @@ mod tests {
                 &bad_syntax,
                 "cel",
                 CelViolationMode::Field,
-                CelViolationMode::Field
+                &StaticType::Dyn,
             )
             .is_err()
         );
@@ -1275,10 +1172,79 @@ mod tests {
                 &missing_expression,
                 "cel",
                 CelViolationMode::Field,
-                CelViolationMode::Field
+                &StaticType::Dyn,
             )
             .is_err()
         );
+    }
+
+    fn rule_program(
+        expression: &str,
+        message: Option<&str>,
+        mode: CelViolationMode,
+    ) -> CelRuleProgram {
+        CelRuleProgram::compile(
+            expression.to_string(),
+            Some("id".to_string()),
+            message.map(str::to_string),
+            "cel[0]".to_string(),
+            mode,
+            &StaticType::Dyn,
+        )
+        .expect("rule should compile")
+    }
+
+    /// `validate.proto`, `Rule.message`: a non-empty message wins over the
+    /// string the expression returns; without either the message is
+    /// `"<expression>" returned false`. Field- and message-level rules agree.
+    #[test]
+    fn violation_message_follows_the_rule_definition() {
+        let cfg = ValidationConfig::default();
+        for mode in [CelViolationMode::Field, CelViolationMode::Message] {
+            for (expression, message, expected) in [
+                ("false", Some("own text"), "own text"),
+                ("'returned text'", Some("own text"), "own text"),
+                ("'returned text'", None, "returned text"),
+                ("'returned text'", Some(""), "returned text"),
+                ("false", None, "\"false\" returned false"),
+                ("false", Some(""), "\"false\" returned false"),
+            ] {
+                let violation = rule_program(expression, message, mode)
+                    .evaluate_value_with_this(&prost_reflect::Value::Bool(false), &cfg)
+                    .expect("rule should evaluate")
+                    .expect("rule should be violated");
+                assert_eq!(
+                    violation.message(),
+                    expected,
+                    "{expression} / {message:?} / {mode:?}"
+                );
+            }
+        }
+    }
+
+    /// Edge inputs a validated message can carry. `cel` 0.13 counted bytes in
+    /// `size()`, panicked on `-int64::MIN` and on `b''` as a `contains`
+    /// argument, and converted NaN to an int.
+    #[test]
+    fn builtins_follow_the_cel_spec_on_edge_inputs() {
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
+        for (expr, expected) in [
+            ("'h\u{e9}llo'.size() == 5", Some(true)),
+            ("size('\u{1f44d}') == 1", Some(true)),
+            ("b'\\xc3\\xa9'.size() == 2", Some(true)),
+            ("-(-9223372036854775807 - 1) > 0", None),
+            ("9223372036854775807 + 1 > 0", None),
+            ("1 / 0 > 0", None),
+            ("int(0.0 / 0.0) == 0", None),
+            ("duration('99999999999999999999h') > duration('1s')", None),
+            ("int(timestamp('1970-01-01T00:00:07Z')) == 7", Some(true)),
+        ] {
+            let got = Program::compile(expr)
+                .expect("program should compile")
+                .execute(&ctx)
+                .ok();
+            assert_eq!(got, expected.map(CelValue::Bool), "{expr}");
+        }
     }
 
     #[test]
@@ -1287,6 +1253,7 @@ mod tests {
 
         let bool_program = CelRuleProgram {
             rule_id: "foo".to_string(),
+            expression: String::new(),
             message: Some("fizz".to_string()),
             rule_path: "cel[0]".to_string(),
             program: Program::compile("false").expect("program should compile"),
@@ -1302,6 +1269,7 @@ mod tests {
         };
         let string_program = CelRuleProgram {
             rule_id: "bar".to_string(),
+            expression: String::new(),
             message: None,
             rule_path: "cel[1]".to_string(),
             program: Program::compile("'buzz'").expect("program should compile"),
@@ -1332,6 +1300,7 @@ mod tests {
 
         let invalid_type_program = CelRuleProgram {
             rule_id: "bad_type".to_string(),
+            expression: String::new(),
             message: None,
             rule_path: "cel[2]".to_string(),
             program: Program::compile("1.23").expect("program should compile"),
@@ -1382,11 +1351,11 @@ mod tests {
         assert_eq!(fail_fast.len(), 1);
     }
 
-    // ---- cel_int unit tests ----
+    // ---- int() conversions of the cel standard library ----
 
     #[test]
     fn cel_int_converts_timestamp_to_epoch_seconds() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program =
             Program::compile("int(timestamp('2023-01-01T00:00:00Z'))").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
@@ -1395,7 +1364,7 @@ mod tests {
 
     #[test]
     fn cel_int_converts_string_to_int() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program = Program::compile("int('42')").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
         assert_eq!(result, CelValue::Int(42));
@@ -1403,7 +1372,7 @@ mod tests {
 
     #[test]
     fn cel_int_converts_negative_string() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program = Program::compile("int('-100')").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
         assert_eq!(result, CelValue::Int(-100));
@@ -1411,7 +1380,7 @@ mod tests {
 
     #[test]
     fn cel_int_truncates_float() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program = Program::compile("int(3.9)").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
         assert_eq!(result, CelValue::Int(3));
@@ -1419,7 +1388,7 @@ mod tests {
 
     #[test]
     fn cel_int_passes_through_int() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program = Program::compile("int(7)").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
         assert_eq!(result, CelValue::Int(7));
@@ -1427,7 +1396,7 @@ mod tests {
 
     #[test]
     fn cel_int_converts_uint_to_int() {
-        let ctx = build_cel_context();
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         let program = Program::compile("int(uint(5))").expect("should compile");
         let result = program.execute(&ctx).expect("should execute");
         assert_eq!(result, CelValue::Int(5));
@@ -1451,7 +1420,7 @@ mod tests {
         let presence = collect_has_paths(&has_program, "this");
         let this = reflect_message_to_cel(&message, &presence, &[])
             .expect("message should convert to CEL");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let has_absent_oneof_message = has_program.execute(&ctx).expect("execution should succeed");
         assert_eq!(has_absent_oneof_message, CelValue::Bool(false));
@@ -1461,7 +1430,7 @@ mod tests {
         let presence = collect_has_paths(&guarded_program, "this");
         let this =
             reflect_message_to_cel(&message, &presence, &[]).expect("message should convert");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let guarded_absent_oneof_message = guarded_program
             .execute(&ctx)
@@ -1489,7 +1458,7 @@ mod tests {
         let presence = collect_has_paths(&program, "this");
         let this = reflect_message_to_cel(&message, &presence, &[])
             .expect("message should convert to CEL");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let has_present_oneof_message = program.execute(&ctx).expect("execution should succeed");
         assert_eq!(has_present_oneof_message, CelValue::Bool(true));
@@ -1524,7 +1493,7 @@ mod tests {
         let presence = collect_has_paths(&program, "this");
         let this =
             reflect_message_to_cel(&message, &presence, &[]).expect("message should convert");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let result = program
             .execute(&ctx)
@@ -1549,7 +1518,7 @@ mod tests {
         let presence = collect_has_paths(&program, "this");
         let this =
             reflect_message_to_cel(&message, &presence, &[]).expect("message should convert");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let result = program
             .execute(&ctx)
@@ -1627,9 +1596,102 @@ mod tests {
         let presence = collect_has_paths(&program, "this");
         let this =
             reflect_message_to_cel(&message, &presence, &[]).expect("message should convert");
-        let mut ctx = build_cel_context();
+        let mut ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
         ctx.add_variable_from_value("this", this);
         let result = program.execute(&ctx).expect("execution should succeed");
         assert_eq!(result, CelValue::Bool(true));
+    }
+
+    /// The reference implementation enables the CEL strings extension.
+    #[test]
+    fn strings_extension_is_declared() {
+        let ctx = build_cel_context(DEFAULT_ITERATION_LIMIT);
+        for expression in [
+            "'AbC'.lowerAscii() == 'abc'",
+            "'AbC'.upperAscii() == 'ABC'",
+            "' a '.trim() == 'a'",
+            "'aa'.replace('a', 'b') == 'bb'",
+            "'a,b'.split(',') == ['a', 'b']",
+            "'abc'.substring(1) == 'bc'",
+            "'abc'.charAt(1) == 'b'",
+            "'abcb'.indexOf('b') == 1",
+            "'abcb'.lastIndexOf('b') == 3",
+            "['a', 'b'].join(',') == 'a,b'",
+            "'abc'.reverse() == 'cba'",
+            "strings.quote('a') == '\"a\"'",
+            "'%s is %d'.format(['x', 1]) == 'x is 1'",
+        ] {
+            let program = Program::compile(expression).expect("expression parses");
+            assert_eq!(
+                program.execute(&ctx),
+                Ok(CelValue::Bool(true)),
+                "{expression}"
+            );
+        }
+    }
+
+    /// Four elements cost 4 outer and 4 * 4 inner iterations.
+    #[test]
+    fn iteration_limit_bounds_a_rule_evaluation() {
+        let program = rule_program(
+            "this.map(x, this.map(y, y)).size() == 4",
+            None,
+            CelViolationMode::Field,
+        );
+        let list = prost_reflect::Value::List((0..4).map(prost_reflect::Value::I32).collect());
+        let with_limit = |limit| ValidationConfig {
+            cel_context: cel_context(NonZeroU64::new(limit)),
+            ..ValidationConfig::default()
+        };
+
+        match program.evaluate_value_with_this(&list, &with_limit(19)) {
+            Err(Error::LimitExceeded(err)) => {
+                assert!(err.cause.contains("limit of 19"), "{}", err.cause);
+            }
+            other => panic!("expected a limit error, got {other:?}"),
+        }
+        for cfg in [with_limit(20), with_limit(0), ValidationConfig::default()] {
+            assert!(matches!(
+                program.evaluate_value_with_this(&list, &cfg),
+                Ok(None)
+            ));
+        }
+    }
+
+    /// Upstream builds the default message with Go's `%q`.
+    #[test]
+    fn default_message_quotes_the_expression_as_go_does() {
+        for (text, quoted) in [
+            ("this > 0", r#""this > 0""#),
+            ("this == \"a\\b\"", r#""this == \"a\\b\"""#),
+            ("'\u{1}' == ''", r#""'\x01' == ''""#),
+            ("'\t\n\u{7}\u{b}\u{7f}'", r#""'\t\n\a\v\x7f'""#),
+            ("'é\u{301}€😀'", "\"'é\u{301}€😀'\""),
+            ("'\u{a0}\u{ad}\u{200b}'", r#""'\u00a0\u00ad\u200b'""#),
+            ("'\u{e0001}'", r#""'\U000e0001'""#),
+        ] {
+            assert_eq!(go_quote(text), quoted, "{text:?}");
+        }
+    }
+
+    /// A negative `Duration` has negative `seconds` and `nanos`.
+    #[test]
+    fn duration_converts_with_its_sign() {
+        let descriptor = prost_reflect::DescriptorPool::global()
+            .get_message_by_name("google.protobuf.Duration")
+            .expect("well-known type");
+        for (seconds, nanos, millis) in [
+            (-1, -500_000_000, -1500),
+            (0, -500_000_000, -500),
+            (2, 500_000_000, 2500),
+        ] {
+            let mut message = DynamicMessage::new(descriptor.clone());
+            message.set_field_by_name("seconds", prost_reflect::Value::I64(seconds));
+            message.set_field_by_name("nanos", prost_reflect::Value::I32(nanos));
+            assert_eq!(
+                try_unwrap_well_known_message(&message),
+                Some(CelValue::Duration(chrono::TimeDelta::milliseconds(millis))),
+            );
+        }
     }
 }

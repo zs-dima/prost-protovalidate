@@ -15,37 +15,18 @@ use prost_protovalidate_types::{
     SFixed64Rules, SInt32Rules, SInt64Rules, UInt32Rules, UInt64Rules,
 };
 
-/// Wrap float/double `inner` checks in a labeled block with NaN/Inf guards
-/// that match runtime's early-return semantics:
-/// - `finite = true` + NaN/Inf → emit `<prefix>.finite`, skip remaining checks
-/// - NaN + any range constraint → emit the runtime's NaN-range violation, skip
-///   remaining checks
-/// - Otherwise: run the standard checks (`const` / range / `in` / `not_in`).
-///
-/// When neither guard applies (no `finite`, no range bounds), the original
-/// flat checks are returned unchanged.
-fn wrap_with_float_guards(
+/// Bind the float/double value once as `_v`, run the `inner` checks (which
+/// were generated against `_v`) and append the `finite` check. Each rule is
+/// independent, as in the runtime evaluator and the schema's CEL.
+fn wrap_float_checks(
     prefix: &str,
     finite_required: bool,
-    nan_range: Option<(String, String)>,
     value_access: &TokenStream,
     proto_name: &str,
     inner: &[TokenStream],
 ) -> Vec<TokenStream> {
-    if inner.is_empty() && !finite_required && nan_range.is_none() {
+    if inner.is_empty() && !finite_required {
         return Vec::new();
-    }
-
-    // No NaN/Inf handling needed: still bind `_v` once so `inner` (which was
-    // generated against `_v`) resolves cleanly. The single binding also avoids
-    // re-evaluating `value_access` per check.
-    if !finite_required && nan_range.is_none() {
-        return vec![quote! {
-            {
-                let _v = #value_access;
-                #(#inner)*
-            }
-        }];
     }
 
     let finite_check = if finite_required {
@@ -56,20 +37,6 @@ fn wrap_with_float_guards(
                 violations.push(::prost_protovalidate::Violation::new(
                     #proto_name, #rule_id, #message,
                 ));
-                break 'numeric_check;
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    let nan_range_check = if let Some((rule_id, rule_path)) = nan_range {
-        quote! {
-            if _v.is_nan() {
-                violations.push(::prost_protovalidate::Violation::new_constraint(
-                    #proto_name, #rule_id, #rule_path,
-                ));
-                break 'numeric_check;
             }
         }
     } else {
@@ -79,11 +46,8 @@ fn wrap_with_float_guards(
     vec![quote! {
         {
             let _v = #value_access;
-            'numeric_check: {
-                #finite_check
-                #nan_range_check
-                #(#inner)*
-            }
+            #(#inner)*
+            #finite_check
         }
     }]
 }
@@ -95,15 +59,21 @@ struct NumericParts {
     const_part: Option<(TokenStream, String)>,
     /// Resolved range rule plus the bound literals it compares against.
     range: Option<(RangeRule, Option<TokenStream>, Option<TokenStream>)>,
-    /// `(rule_id, rule_path)` a NaN value produces against the bounds
-    /// (float/double only).
-    nan_range: Option<(String, String)>,
     in_vals: Vec<TokenStream>,
+    in_message: String,
     not_in_vals: Vec<TokenStream>,
+    not_in_message: String,
 }
 
 impl NumericParts {
-    fn generate(self, value_access: &TokenStream, proto_name: &str) -> Vec<TokenStream> {
+    /// `float` adds the NaN test to the range check: every comparison with
+    /// NaN is false, so the bound check alone would accept it.
+    fn generate(
+        self,
+        value_access: &TokenStream,
+        proto_name: &str,
+        float: bool,
+    ) -> Vec<TokenStream> {
         let mut checks = Vec::new();
 
         if let Some((literal, message)) = self.const_part {
@@ -124,12 +94,13 @@ impl NumericParts {
                 lt.as_ref(),
                 value_access,
                 proto_name,
+                float,
             ));
         }
 
         if !self.in_vals.is_empty() {
             let rule_id = numeric::in_id(self.prefix);
-            let message = numeric::IN_MESSAGE;
+            let message = &self.in_message;
             let vals = &self.in_vals;
             checks.push(quote! {
                 if ![#(#vals),*].contains(&#value_access) {
@@ -142,7 +113,7 @@ impl NumericParts {
 
         if !self.not_in_vals.is_empty() {
             let rule_id = numeric::not_in_id(self.prefix);
-            let message = numeric::NOT_IN_MESSAGE;
+            let message = &self.not_in_message;
             let vals = &self.not_in_vals;
             checks.push(quote! {
                 if [#(#vals),*].contains(&#value_access) {
@@ -166,9 +137,15 @@ pub(super) fn generate_range_check(
     lt: Option<&TokenStream>,
     value_access: &TokenStream,
     proto_name: &str,
+    nan_violates: bool,
 ) -> Vec<TokenStream> {
     let Some(predicate) = range_predicate(rule.kind, value_access, gt, lt) else {
         return Vec::new();
+    };
+    let predicate = if nan_violates {
+        quote! { #value_access.is_nan() || #predicate }
+    } else {
+        predicate
     };
     let rule_id = &rule.rule_id;
     let rule_path = &rule.rule_path;
@@ -178,10 +155,10 @@ pub(super) fn generate_range_check(
     vec![quote! {
         #[allow(unused_comparisons)]
         if #predicate {
-            let mut violation = ::prost_protovalidate::Violation::new_constraint(
-                #proto_name, #rule_id, #rule_path,
+            let mut violation = ::prost_protovalidate::Violation::new(
+                #proto_name, #rule_id, #message,
             );
-            violation.set_message(#message);
+            violation.set_rule_path(#rule_path);
             violations.push(violation);
         }
     }]
@@ -247,6 +224,50 @@ fn range_predicate(
     })
 }
 
+/// A rule value as a Rust expression in generated code.
+trait RuleLiteral: Copy {
+    fn literal(self) -> TokenStream;
+}
+
+macro_rules! int_literal {
+    ($($ty:ty),*) => {$(
+        impl RuleLiteral for $ty {
+            fn literal(self) -> TokenStream {
+                let value = self;
+                quote! { #value }
+            }
+        }
+    )*};
+}
+
+int_literal!(i32, i64, u32, u64);
+
+/// `quote!` writes a float as a literal and proc-macro2 asserts it is
+/// finite, so an infinite or NaN rule value needs an expression. NaN goes
+/// through `from_bits`: rustc's `invalid_nan_comparisons` flags a comparison
+/// with the `NAN` constant in the user's crate.
+macro_rules! float_literal {
+    ($($ty:ident),*) => {$(
+        impl RuleLiteral for $ty {
+            fn literal(self) -> TokenStream {
+                let value = self;
+                if value.is_finite() {
+                    quote! { #value }
+                } else if value.is_nan() {
+                    let bits = value.to_bits();
+                    quote! { $ty::from_bits(#bits) }
+                } else if value.is_sign_positive() {
+                    quote! { $ty::INFINITY }
+                } else {
+                    quote! { $ty::NEG_INFINITY }
+                }
+            }
+        }
+    )*};
+}
+
+float_literal!(f32, f64);
+
 /// Build [`NumericParts`] from a numeric rules struct: extracts the bound
 /// oneofs, resolves the shared range/NaN metadata, and captures the value
 /// literals.
@@ -263,18 +284,19 @@ macro_rules! numeric_parts {
             Some(LessThan::Lte(v)) => (None, Some(*v)),
             None => (None, None),
         };
-        let gt_tokens = gt.or(gte).map(|v| quote! { #v });
-        let lt_tokens = lt.or(lte).map(|v| quote! { #v });
+        let gt_tokens = gt.or(gte).map(RuleLiteral::literal);
+        let lt_tokens = lt.or(lte).map(RuleLiteral::literal);
         NumericParts {
             prefix: $prefix,
             const_part: $rules
                 .r#const
-                .map(|c| (quote! { #c }, numeric::const_message(c))),
-            range: numeric::range_rule($prefix, gt, gte, lt, lte, |v| v.to_string())
+                .map(|c| (c.literal(), numeric::const_message(c))),
+            range: numeric::range_rule($prefix, gt, gte, lt, lte, |v| numeric::render(v))
                 .map(|rule| (rule, gt_tokens, lt_tokens)),
-            nan_range: numeric::nan_range_rule($prefix, gt, gte, lt, lte),
-            in_vals: $rules.r#in.iter().map(|v| quote! { #v }).collect(),
-            not_in_vals: $rules.not_in.iter().map(|v| quote! { #v }).collect(),
+            in_vals: $rules.r#in.iter().map(|v| v.literal()).collect(),
+            in_message: numeric::in_message(&$rules.r#in),
+            not_in_vals: $rules.not_in.iter().map(|v| v.literal()).collect(),
+            not_in_message: numeric::not_in_message(&$rules.not_in),
         }
     }};
 }
@@ -286,7 +308,7 @@ macro_rules! int_generator {
             value_access: &TokenStream,
             proto_name: &str,
         ) -> Vec<TokenStream> {
-            numeric_parts!(rules, $prefix, $mod).generate(value_access, proto_name)
+            numeric_parts!(rules, $prefix, $mod).generate(value_access, proto_name, false)
         }
     };
 }
@@ -319,14 +341,12 @@ macro_rules! float_generator {
             value_access: &TokenStream,
             proto_name: &str,
         ) -> Vec<TokenStream> {
-            let parts = numeric_parts!(rules, $prefix, $mod);
-            let nan_range = parts.nan_range.clone();
             let inner_access = quote! { _v };
-            let inner = parts.generate(&inner_access, proto_name);
-            wrap_with_float_guards(
+            let inner =
+                numeric_parts!(rules, $prefix, $mod).generate(&inner_access, proto_name, true);
+            wrap_float_checks(
                 $prefix,
                 rules.finite == Some(true),
-                nan_range,
                 value_access,
                 proto_name,
                 &inner,

@@ -40,22 +40,19 @@ macro_rules! float_rule_eval {
                     Some(v) => v as $value_ty,
                     None => return Ok(()),
                 };
-                // Check finite constraint first
-                if self.finite && (v.is_nan() || v.is_infinite()) {
-                    return Err(ValidationError::new(vec![Violation::new(
+                // Each rule is independent, as in the schema's CEL: NaN
+                // violates every range rule, and `finite` does not suppress
+                // the other rules.
+                let nan = v.is_nan();
+                let mut violations = self.inner.violations(v, nan);
+                if self.finite && (nan || v.is_infinite()) {
+                    violations.push(Violation::new(
                         "",
                         numeric::finite_id($prefix),
                         numeric::FINITE_MESSAGE,
-                    )])
-                    .into());
+                    ));
                 }
-                // NaN fails all range comparisons — reject explicitly
-                if v.is_nan() {
-                    if let Some(violation) = self.inner.nan_range_violation() {
-                        return Err(ValidationError::new(vec![violation]).into());
-                    }
-                }
-                self.inner.evaluate(v)
+                into_result(violations)
             }
         }
     };
@@ -94,7 +91,7 @@ macro_rules! int_rule_eval {
                     Some(v) => v as $value_ty,
                     None => return Ok(()),
                 };
-                self.inner.evaluate(v)
+                into_result(self.inner.violations(v, false))
             }
         }
     };
@@ -121,7 +118,7 @@ macro_rules! extract_bounds {
 mod numeric_inner {
     use prost_protovalidate_types::rules_meta::numeric;
 
-    use super::{Error, ValidationError, Violation};
+    use super::Violation;
 
     /// Shared `const`/range/`in`/`not_in` evaluation for every numeric type.
     ///
@@ -144,9 +141,6 @@ mod numeric_inner {
         /// Resolved range rule (kind + id + path + message), when any bound
         /// is set.
         range: Option<numeric::RangeRule>,
-        /// Precomputed `(rule_id, rule_path)` a NaN value produces against
-        /// the range bounds (float types only ever trigger it).
-        nan_range: Option<(String, String)>,
         r#in: Vec<T>,
         not_in: Vec<T>,
     }
@@ -164,8 +158,7 @@ mod numeric_inner {
                 r#const,
                 gt_bound: gt.or(gte),
                 lt_bound: lt.or(lte),
-                range: numeric::range_rule(prefix, gt, gte, lt, lte, T::to_string),
-                nan_range: numeric::nan_range_rule(prefix, gt, gte, lt, lte),
+                range: numeric::range_rule(prefix, gt, gte, lt, lte, |v| numeric::render(v)),
                 r#in,
                 not_in,
             }
@@ -178,15 +171,10 @@ mod numeric_inner {
                 && self.not_in.is_empty()
         }
 
-        /// The violation a NaN value produces when a range constraint is
-        /// set (empty message per the conformance corpus).
-        pub fn nan_range_violation(&self) -> Option<Violation> {
-            self.nan_range.as_ref().map(|(rule_id, rule_path)| {
-                Violation::new("", rule_id.clone(), "").with_rule_path(rule_path.clone())
-            })
-        }
-
-        pub fn evaluate(&self, v: T) -> Result<(), Error> {
+        /// Violations of `v`. `nan` marks a NaN value, which violates the
+        /// range rule whatever its bounds (every comparison with NaN is
+        /// false, so the bound check alone would accept it).
+        pub fn violations(&self, v: T, nan: bool) -> Vec<Violation> {
             let mut violations = Vec::new();
 
             if let Some(c) = self.r#const {
@@ -200,7 +188,7 @@ mod numeric_inner {
             }
 
             if let Some(range) = &self.range {
-                if range.kind.violated(self.gt_bound, self.lt_bound, v) {
+                if nan || range.kind.violated(self.gt_bound, self.lt_bound, v) {
                     violations.push(
                         Violation::new("", range.rule_id.clone(), range.message.clone())
                             .with_rule_path(range.rule_path.clone()),
@@ -212,7 +200,7 @@ mod numeric_inner {
                 violations.push(Violation::new(
                     "",
                     numeric::in_id(self.prefix),
-                    numeric::IN_MESSAGE,
+                    numeric::in_message(&self.r#in),
                 ));
             }
 
@@ -220,16 +208,20 @@ mod numeric_inner {
                 violations.push(Violation::new(
                     "",
                     numeric::not_in_id(self.prefix),
-                    numeric::NOT_IN_MESSAGE,
+                    numeric::not_in_message(&self.not_in),
                 ));
             }
 
-            if violations.is_empty() {
-                Ok(())
-            } else {
-                Err(ValidationError::new(violations).into())
-            }
+            violations
         }
+    }
+}
+
+fn into_result(violations: Vec<Violation>) -> Result<(), Error> {
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(ValidationError::new(violations).into())
     }
 }
 

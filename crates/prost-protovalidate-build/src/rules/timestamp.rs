@@ -38,11 +38,10 @@ pub(crate) fn generate(
     let field = quote! { self.#field_ident };
     let bind = quote::format_ident!("_ts");
 
-    // Const — runtime emits a constant message; codegen must match.
     if let Some(ref c) = rules.r#const {
         let (secs, nanos) = as_tuple(c);
         let rule_id = meta::CONST_ID;
-        let msg = meta::CONST_MESSAGE;
+        let msg = meta::const_message(secs, nanos);
         let body = quote! {
             if (_ts.seconds, _ts.nanos) != (#secs, #nanos) {
                 violations.push(::prost_protovalidate::Violation::new(
@@ -78,6 +77,7 @@ pub(crate) fn generate(
             lt_tokens.as_ref(),
             &value_access,
             proto_name,
+            false,
         );
         let body = quote! { #(#range_checks)* };
         checks.push(backend.if_msg_field_set(&field, &bind, &body));
@@ -100,7 +100,7 @@ pub(crate) fn generate(
             let w_secs = w.seconds;
             let w_nanos = w.nanos;
             let rule_id = meta::WITHIN_ID;
-            let msg = meta::WITHIN_MESSAGE;
+            let msg = meta::within_message(w_secs, w_nanos);
             quote! {
                 // |ts - now| as nanoseconds (i128 to avoid overflow). Both
                 // bounds fit in i64 by proto spec, so the abs() of the

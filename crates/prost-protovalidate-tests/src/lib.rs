@@ -72,7 +72,16 @@ pub static PARITY_REGISTRY: &[(&str, ValidateFn)] = &[
     parity_entry!("parity.VirtualOneof", parity::VirtualOneof),
     parity_entry!("parity.PresenceMix", parity::PresenceMix),
     parity_entry!("parity.BytesPatternRaw", parity::BytesPatternRaw),
+    parity_entry!("parity.PatternUnanchored", parity::PatternUnanchored),
+    parity_entry!("parity.NumericRuleMatrix", parity::NumericRuleMatrix),
+    parity_entry!("parity.FormatRuleMatrix", parity::FormatRuleMatrix),
+    parity_entry!("parity.MiscRuleMatrix", parity::MiscRuleMatrix),
+    parity_entry!("parity.RangeMatrixSigned", parity::RangeMatrixSigned),
+    parity_entry!("parity.RangeMatrixUnsigned", parity::RangeMatrixUnsigned),
+    parity_entry!("parity.RangeMatrixFloat", parity::RangeMatrixFloat),
+    parity_entry!("parity.RangeMatrixTime", parity::RangeMatrixTime),
     parity_entry!("parity.FloatFiniteRules", parity::FloatFiniteRules),
+    parity_entry!("parity.NonFiniteRuleValues", parity::NonFiniteRuleValues),
     parity_entry!(
         "parity.VirtualOneofImplicitIgnore",
         parity::VirtualOneofImplicitIgnore

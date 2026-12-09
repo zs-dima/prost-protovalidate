@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use prost_reflect::ReflectMessage;
 
-use crate::config::{NopFilter, ValidationConfig, ValidationOption, ValidatorOption};
+use crate::config::{ValidationConfig, ValidationOption, ValidatorOption};
 use crate::error::Error;
 
 mod builder;
@@ -16,6 +16,8 @@ mod wire;
 
 use builder::Builder;
 use evaluator::MessageEvaluator;
+#[cfg(feature = "cel")]
+pub(crate) use evaluator::cel::{CelContext, DEFAULT_ITERATION_LIMIT, cel_context};
 
 /// Thread-safe validator for Protocol Buffer messages.
 ///
@@ -39,24 +41,27 @@ impl Validator {
     /// Create a new `Validator` with the given options.
     #[must_use]
     pub fn with_options(options: &[ValidatorOption]) -> Self {
-        let mut fail_fast = false;
+        let mut config = ValidationConfig::default();
         let mut disable_lazy = false;
         let mut allow_unknown_fields = false;
         let mut additional_descriptor_sets = Vec::new();
         let mut message_descriptors = Vec::new();
-        let mut now_fn = crate::config::default_now_fn();
 
         for opt in options {
             match opt {
-                ValidatorOption::FailFast => fail_fast = true,
+                ValidatorOption::FailFast => config.fail_fast = true,
                 ValidatorOption::DisableLazy => disable_lazy = true,
                 ValidatorOption::AllowUnknownFields => allow_unknown_fields = true,
-                ValidatorOption::NowFn(f) => now_fn = std::sync::Arc::clone(f),
+                ValidatorOption::NowFn(f) => config.now_fn = std::sync::Arc::clone(f),
                 ValidatorOption::AdditionalDescriptorSetBytes(bytes) => {
                     additional_descriptor_sets.push(bytes.clone());
                 }
                 ValidatorOption::MessageDescriptors(descriptors) => {
                     message_descriptors.extend(descriptors.iter().cloned());
+                }
+                #[cfg(feature = "cel")]
+                ValidatorOption::CelIterationLimit(limit) => {
+                    config.cel_context = cel_context(*limit);
                 }
             }
         }
@@ -70,14 +75,7 @@ impl Validator {
             builder.preload(descriptor);
         }
 
-        Self {
-            builder,
-            config: ValidationConfig {
-                fail_fast,
-                filter: std::sync::Arc::new(NopFilter),
-                now_fn,
-            },
-        }
+        Self { builder, config }
     }
 
     /// Validate a message against its `buf.validate` rules.
@@ -110,11 +108,7 @@ impl Validator {
 }
 
 fn effective_config(base: &ValidationConfig, options: &[ValidationOption]) -> ValidationConfig {
-    let mut cfg = ValidationConfig {
-        fail_fast: base.fail_fast,
-        filter: std::sync::Arc::clone(&base.filter),
-        now_fn: std::sync::Arc::clone(&base.now_fn),
-    };
+    let mut cfg = base.clone();
 
     for option in options {
         match option {
@@ -323,5 +317,30 @@ mod tests {
                 .is_ok()
         );
         assert!(seen_required_true.load(Ordering::Relaxed));
+    }
+
+    #[cfg(feature = "cel")]
+    #[test]
+    fn cel_iteration_limit_option_configures_the_context() {
+        use std::num::NonZeroU64;
+
+        let program = cel::Program::compile("[1, 2, 3].all(x, x > 0)").expect("expression parses");
+        let context =
+            |options: &[ValidatorOption]| Validator::with_options(options).config.cel_context;
+
+        assert_eq!(
+            program.execute(&context(&[ValidatorOption::CelIterationLimit(
+                NonZeroU64::new(2)
+            )])),
+            Err(cel::ExecutionError::IterationBudgetExceeded { limit: 2 })
+        );
+        assert_eq!(
+            program.execute(&context(&[ValidatorOption::CelIterationLimit(None)])),
+            Ok(true.into())
+        );
+        assert!(Arc::ptr_eq(
+            &context(&[]),
+            &cel_context(DEFAULT_ITERATION_LIMIT)
+        ));
     }
 }

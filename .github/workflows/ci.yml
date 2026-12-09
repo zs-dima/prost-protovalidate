@@ -33,6 +33,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets -p prost-protovalidate --no-default-features -- -D warnings
+      - run: cargo clippy --all-targets -p prost-protovalidate --no-default-features --features reflect -- -D warnings
       - run: cargo clippy --all-targets -p prost-protovalidate --no-default-features --features tonic -- -D warnings
 
   test:
@@ -50,6 +51,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - run: cargo test --all-features
       - run: cargo test -p prost-protovalidate --no-default-features
+      - run: cargo test -p prost-protovalidate --no-default-features --features reflect
       - run: cargo test -p prost-protovalidate-tests --no-default-features
       # The `tonic` feature without `tonic-types` is a distinct cfg path
       # (no BadRequest detail attachment). Exercise it explicitly so
@@ -94,7 +96,7 @@ jobs:
           go-version: stable
           cache: false # no go.mod in this repo; Go is only used to install the conformance harness
       - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-      - run: make conformance
+      - run: make conformance-count
 
   semver:
     name: SemVer Checks

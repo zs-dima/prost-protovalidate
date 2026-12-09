@@ -1,6 +1,8 @@
 pub(crate) mod any;
 #[cfg(feature = "cel")]
 pub(crate) mod cel;
+#[cfg(feature = "cel")]
+pub(crate) mod cel_check;
 pub(crate) mod embedded;
 pub(crate) mod enum_check;
 pub(crate) mod field;

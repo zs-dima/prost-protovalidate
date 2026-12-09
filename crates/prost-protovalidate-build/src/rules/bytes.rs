@@ -14,7 +14,7 @@ pub(crate) fn generate(
 ) -> Vec<TokenStream> {
     let mut checks = Vec::new();
 
-    // Const — runtime formats `{c:?}` (Vec<u8> Debug, e.g. `[1, 2, 3]`).
+    // Const
     if let Some(ref c) = rules.r#const {
         let c_bytes = c.as_slice();
         let rule_id = meta::CONST_ID;
@@ -28,7 +28,7 @@ pub(crate) fn generate(
         });
     }
 
-    // Exact length — runtime message has no trailing " bytes".
+    // Exact length
     if let Some(len) = rules.len {
         let len_usize = len as usize;
         let rule_id = meta::LEN_ID;
@@ -109,7 +109,7 @@ pub(crate) fn generate(
         });
     }
 
-    // Prefix — runtime formats `{prefix:?}` (Vec<u8> Debug).
+    // Prefix.
     if let Some(ref prefix) = rules.prefix {
         let prefix_bytes = prefix.as_slice();
         let rule_id = meta::PREFIX_ID;
@@ -123,7 +123,7 @@ pub(crate) fn generate(
         });
     }
 
-    // Suffix — runtime formats `{suffix:?}`.
+    // Suffix.
     if let Some(ref suffix) = rules.suffix {
         let suffix_bytes = suffix.as_slice();
         let rule_id = meta::SUFFIX_ID;
@@ -160,7 +160,7 @@ pub(crate) fn generate(
     // In
     if !rules.r#in.is_empty() {
         let rule_id = meta::IN_ID;
-        let msg = meta::IN_MESSAGE;
+        let msg = meta::in_message(&rules.r#in);
         let vals: Vec<_> = rules
             .r#in
             .iter()
@@ -181,7 +181,7 @@ pub(crate) fn generate(
     // Not-in
     if !rules.not_in.is_empty() {
         let rule_id = meta::NOT_IN_ID;
-        let msg = meta::NOT_IN_MESSAGE;
+        let msg = meta::not_in_message(&rules.not_in);
         let vals: Vec<_> = rules
             .not_in
             .iter()
@@ -235,32 +235,29 @@ fn generate_well_known(
             meta::IPV6_MESSAGE,
             quote! { #value_access.len() != 16 },
         ),
-        bytes_rules::WellKnown::Uuid(true) => {
-            // The empty variant is a constraint-style violation (no
-            // message, rule path `bytes.uuid`), unlike the other formats.
-            let empty_id = meta::UUID_EMPTY_ID;
-            let path = meta::UUID_ID;
-            let id = meta::UUID_ID;
-            let msg = meta::UUID_MESSAGE;
-            return vec![quote! {
-                if #value_access.is_empty() {
-                    violations.push(::prost_protovalidate::Violation::new_constraint(
-                        #proto_name, #empty_id, #path,
-                    ));
-                } else if #value_access.len() != 16 {
-                    violations.push(::prost_protovalidate::Violation::new(
-                        #proto_name, #id, #msg,
-                    ));
-                }
-            }];
-        }
-        _ => return Vec::new(),
+        bytes_rules::WellKnown::Uuid(true) => (
+            meta::UUID_EMPTY_ID,
+            meta::UUID_EMPTY_MESSAGE,
+            meta::UUID_ID,
+            meta::UUID_MESSAGE,
+            quote! { #value_access.len() != 16 },
+        ),
+        // No wildcard: a format added upstream must fail to compile here
+        // instead of generating no check.
+        bytes_rules::WellKnown::Ip(false)
+        | bytes_rules::WellKnown::Ipv4(false)
+        | bytes_rules::WellKnown::Ipv6(false)
+        | bytes_rules::WellKnown::Uuid(false) => return Vec::new(),
     };
+    // The schema defines the empty variant on the format's own rule field,
+    // so its rule path is the format id.
     vec![quote! {
         if #value_access.is_empty() {
-            violations.push(::prost_protovalidate::Violation::new(
+            let mut violation = ::prost_protovalidate::Violation::new(
                 #proto_name, #empty_id, #empty_msg,
-            ));
+            );
+            violation.set_rule_path(#id);
+            violations.push(violation);
         } else if #len_check {
             violations.push(::prost_protovalidate::Violation::new(
                 #proto_name, #id, #msg,

@@ -4,14 +4,12 @@ resolver = "3"
 exclude = [".github", "bacon.toml", "deny.toml"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 authors = ["prost-protovalidate contributors"]
 edition = "2024"
 rust-version = "1.86"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/zs-dima/prost-protovalidate"
-homepage = "https://github.com/zs-dima/prost-protovalidate"
-documentation = "https://docs.rs/prost-protovalidate"
 keywords = ["protobuf", "validation", "prost", "buf", "cel"]
 categories = ["encoding", "development-tools"]
 
@@ -31,13 +29,13 @@ prost-reflect = { version = "0.16", features = ["derive", "serde"] }
 prost-reflect-build = "0.16"
 
 # buffa backend (test-only today; pinned exact while pre-1.0)
-buffa = "=0.8.1"
-buffa-types = "=0.8.1"
-buffa-build = "=0.8.1"
+buffa = "=0.9.2"
+buffa-types = "=0.9.2"
+buffa-build = "=0.9.2"
 
-prost-protovalidate-types = { package = "prost-protovalidate-types", path = "crates/prost-protovalidate-types", version = "=0.6.1" }
-prost-protovalidate = { package = "prost-protovalidate", path = "crates/prost-protovalidate", version = "=0.6.1" }
-prost-protovalidate-build = { package = "prost-protovalidate-build", path = "crates/prost-protovalidate-build", version = "=0.6.1" }
+prost-protovalidate-types = { package = "prost-protovalidate-types", path = "crates/prost-protovalidate-types", version = "=0.7.0" }
+prost-protovalidate = { package = "prost-protovalidate", path = "crates/prost-protovalidate", version = "=0.7.0" }
+prost-protovalidate-build = { package = "prost-protovalidate-build", path = "crates/prost-protovalidate-build", version = "=0.7.0" }
 
 # Error handling
 thiserror = "2.0"
@@ -45,14 +43,14 @@ thiserror = "2.0"
 # Code generation
 quote = "1"
 proc-macro2 = "1"
-prettyplease = "0.2"
-syn = "2"
+prettyplease = "0.3"
+syn = "3"
 
 # Utilities
 regex = "1"
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-cel = { version = "0.13", features = ["json", "chrono"] }
+cel = { version = "0.16.1", default-features = false, features = ["regex", "chrono"] }
 fluent-uri = "0.4"
 tonic = { version = "0.14", default-features = false }
 tonic-types = "0.14"
@@ -60,6 +58,7 @@ tonic-types = "0.14"
 # Testing
 pretty_assertions = "1"
 proptest = "1"
+tempfile = "3"
 criterion = { version = "0.8.2", default-features = false }
 
 [profile.bench]

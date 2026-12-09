@@ -71,7 +71,8 @@ impl RuntimeBridge {
     /// # Errors
     ///
     /// Returns [`Error::Validation`] for rule violations, or
-    /// [`Error::Compilation`] / [`Error::Runtime`] when rule evaluation fails.
+    /// [`Error::Compilation`] / [`Error::Runtime`] / [`Error::LimitExceeded`]
+    /// when rule evaluation fails.
     /// Returns [`Error::Runtime`] if `full_name` is absent from the pool or the
     /// bytes fail to decode.
     pub fn validate_wire(&self, full_name: &str, wire_bytes: &[u8]) -> Result<(), Error> {
@@ -92,8 +93,9 @@ impl RuntimeBridge {
 /// Collapse a runtime [`Error`] into the [`ValidationError`] the
 /// [`Validate`](crate::Validate) trait returns.
 ///
-/// [`Error::Validation`] passes through unchanged. [`Error::Compilation`] and
-/// [`Error::Runtime`] cannot be represented by the trait's return type, so they
+/// [`Error::Validation`] passes through unchanged. [`Error::Compilation`],
+/// [`Error::Runtime`] and [`Error::LimitExceeded`] cannot be represented by the
+/// trait's return type, so they
 /// surface as a single synthesized [`Violation`] carrying the error's cause
 /// (empty `rule_id`) rather than silently succeeding — the same
 /// known-limitation class as `bytes.pattern` on invalid UTF-8 in the
@@ -105,5 +107,6 @@ pub fn error_to_validation_error(error: Error) -> ValidationError {
         Error::Validation(err) => err,
         Error::Compilation(err) => ValidationError::single(Violation::new("", "", err.cause)),
         Error::Runtime(err) => ValidationError::single(Violation::new("", "", err.cause)),
+        Error::LimitExceeded(err) => ValidationError::single(Violation::new("", "", err.cause)),
     }
 }

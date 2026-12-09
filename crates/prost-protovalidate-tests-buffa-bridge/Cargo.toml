@@ -10,13 +10,10 @@ publish = false
 
 [dependencies]
 buffa = { workspace = true }
-# Generated buffa code may reference `::buffa_types::google::protobuf::*` for
-# well-known types; declared so the include compiles regardless of the corpus.
-buffa-types = { workspace = true }
 # The `runtime_bridge` generated code delegates to the runtime engine, so this
 # crate's own build needs `reflect` + `cel` (unlike the standard-only
 # `prost-protovalidate-tests-buffa`, which builds slim).
-prost-protovalidate = { path = "../prost-protovalidate", version = "=0.6.1", features = [
+prost-protovalidate = { path = "../prost-protovalidate", version = "=0.7.0", features = [
     "cel",
 ] }
 

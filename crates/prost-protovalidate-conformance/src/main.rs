@@ -153,6 +153,7 @@ fn run_test_case(
         Ok(Err(Error::Validation(err))) => validation_error(err.to_proto()),
         Ok(Err(Error::Compilation(err))) => compilation_error(err.cause),
         Ok(Err(Error::Runtime(err))) => runtime_error(err.cause),
+        Ok(Err(Error::LimitExceeded(err))) => runtime_error(err.cause),
         Ok(Err(err)) => unexpected_error(err.to_string()),
         Err(p) => runtime_error(panic_message(&p)),
     }

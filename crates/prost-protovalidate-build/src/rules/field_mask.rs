@@ -23,7 +23,7 @@ pub(crate) fn generate(
     // Const: exact paths equality.
     if let Some(ref expected) = rules.r#const {
         let const_id = meta::CONST_ID;
-        let const_msg = meta::CONST_MESSAGE;
+        let const_msg = meta::const_message(&expected.paths);
         let expected_paths = &expected.paths;
         let body = quote! {
             let _expected: &[&str] = &[#(#expected_paths),*];
@@ -41,7 +41,7 @@ pub(crate) fn generate(
     // In: every path must match at least one allowed entry (exact or prefix).
     if !rules.r#in.is_empty() {
         let in_id = meta::IN_ID;
-        let in_msg = meta::IN_MESSAGE;
+        let in_msg = meta::in_message(&rules.r#in);
         let allowed = &rules.r#in;
         let body = quote! {
             let _allowed: &[&str] = &[#(#allowed),*];
@@ -61,7 +61,7 @@ pub(crate) fn generate(
     // Not-in: no path may match any blocked entry (exact or prefix).
     if !rules.not_in.is_empty() {
         let not_in_id = meta::NOT_IN_ID;
-        let not_in_msg = meta::NOT_IN_MESSAGE;
+        let not_in_msg = meta::not_in_message(&rules.not_in);
         let blocked = &rules.not_in;
         let body = quote! {
             let _blocked: &[&str] = &[#(#blocked),*];

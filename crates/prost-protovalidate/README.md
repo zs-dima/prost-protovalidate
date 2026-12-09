@@ -14,7 +14,7 @@ By default, dynamically inspects `prost-reflect` message descriptors, compiles `
 ```toml
 [dependencies]
 prost = "0.14"
-prost-protovalidate = "0.6"
+prost-protovalidate = "0.7"
 ```
 
 Annotate your `.proto` files with `buf.validate` rules:
@@ -65,11 +65,12 @@ validator.validate(&request)?;
 
 ## Compatibility
 
-| prost-protovalidate | prost | prost-reflect | MSRV |
-| ------------------- | ----- | ------------- | ---- |
-| 0.6.x               | 0.14  | 0.16          | 1.86 |
-| 0.5.x               | 0.14  | 0.16          | 1.86 |
-| 0.4.x               | 0.14  | 0.16          | 1.86 |
+| prost-protovalidate | protovalidate | prost | prost-reflect | MSRV |
+| ------------------- | ------------- | ----- | ------------- | ---- |
+| 0.7.x               | v1.3.0        | 0.14  | 0.16          | 1.86 |
+| 0.6.x               | v1.2.2        | 0.14  | 0.16          | 1.86 |
+| 0.5.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
+| 0.4.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
 
 ## License
 

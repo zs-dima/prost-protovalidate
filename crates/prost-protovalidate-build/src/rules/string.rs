@@ -188,14 +188,11 @@ pub(crate) fn generate(
         });
     }
 
-    // In list — sort to match the deterministic runtime format
-    // (`format!("must be in list {sorted:?}")` where `sorted: Vec<&String>`).
+    // In list
     if !rules.r#in.is_empty() {
         let rule_id = meta::IN_ID;
         let msg = meta::in_message(&rules.r#in);
-        let mut sorted: Vec<&String> = rules.r#in.iter().collect();
-        sorted.sort();
-        let vals = sorted;
+        let vals = &rules.r#in;
         checks.push(quote! {
             {
                 let _s: &str = &#value_access;
@@ -208,13 +205,11 @@ pub(crate) fn generate(
         });
     }
 
-    // Not-in list — same sorted format.
+    // Not-in list
     if !rules.not_in.is_empty() {
         let rule_id = meta::NOT_IN_ID;
         let msg = meta::not_in_message(&rules.not_in);
-        let mut sorted: Vec<&String> = rules.not_in.iter().collect();
-        sorted.sort();
-        let vals = sorted;
+        let vals = &rules.not_in;
         checks.push(quote! {
             {
                 let _s: &str = &#value_access;
@@ -357,7 +352,7 @@ fn generate_well_known(
                 value_access,
                 proto_name,
                 "host_and_port",
-                quote! { ::prost_protovalidate::validators::is_host_and_port(&#value_access, false) },
+                quote! { ::prost_protovalidate::validators::is_host_and_port(&#value_access, true) },
             )]
         }
         string_rules::WellKnown::IpWithPrefixlen(true) => {
@@ -412,32 +407,63 @@ fn generate_well_known(
             match prost_protovalidate_types::KnownRegex::try_from(kind) {
                 Ok(prost_protovalidate_types::KnownRegex::HttpHeaderName) => {
                     let empty_id = meta::HEADER_NAME_EMPTY_ID;
+                    let empty_msg = meta::HEADER_NAME_EMPTY_MESSAGE;
                     let id = meta::HEADER_NAME_ID;
+                    let msg = meta::HEADER_NAME_MESSAGE;
                     let path = meta::WELL_KNOWN_REGEX_PATH;
                     vec![quote! {
                         if !::prost_protovalidate::validators::is_http_header_name(&#value_access, #strict) {
-                            let rule_id = if #value_access.is_empty() { #empty_id } else { #id };
-                            violations.push(::prost_protovalidate::Violation::new_constraint(
-                                #proto_name, rule_id, #path,
-                            ));
+                            let mut violation = if #value_access.is_empty() {
+                                ::prost_protovalidate::Violation::new(#proto_name, #empty_id, #empty_msg)
+                            } else {
+                                ::prost_protovalidate::Violation::new(#proto_name, #id, #msg)
+                            };
+                            violation.set_rule_path(#path);
+                            violations.push(violation);
                         }
                     }]
                 }
                 Ok(prost_protovalidate_types::KnownRegex::HttpHeaderValue) => {
                     let id = meta::HEADER_VALUE_ID;
+                    let msg = meta::HEADER_VALUE_MESSAGE;
                     let path = meta::WELL_KNOWN_REGEX_PATH;
                     vec![quote! {
                         if !::prost_protovalidate::validators::is_http_header_value(&#value_access, #strict) {
-                            violations.push(::prost_protovalidate::Violation::new_constraint(
-                                #proto_name, #id, #path,
-                            ));
+                            let mut violation =
+                                ::prost_protovalidate::Violation::new(#proto_name, #id, #msg);
+                            violation.set_rule_path(#path);
+                            violations.push(violation);
                         }
                     }]
                 }
-                _ => Vec::new(),
+                Ok(prost_protovalidate_types::KnownRegex::Unspecified) => Vec::new(),
+                Err(_) => {
+                    unreachable!("unknown well_known_regex values are routed to the runtime")
+                }
             }
         }
-        _ => Vec::new(),
+        // No wildcard: a format added upstream must fail to compile here
+        // instead of generating no check.
+        string_rules::WellKnown::Email(false)
+        | string_rules::WellKnown::Hostname(false)
+        | string_rules::WellKnown::Ip(false)
+        | string_rules::WellKnown::Ipv4(false)
+        | string_rules::WellKnown::Ipv6(false)
+        | string_rules::WellKnown::Uri(false)
+        | string_rules::WellKnown::UriRef(false)
+        | string_rules::WellKnown::Address(false)
+        | string_rules::WellKnown::Uuid(false)
+        | string_rules::WellKnown::Tuuid(false)
+        | string_rules::WellKnown::IpWithPrefixlen(false)
+        | string_rules::WellKnown::Ipv4WithPrefixlen(false)
+        | string_rules::WellKnown::Ipv6WithPrefixlen(false)
+        | string_rules::WellKnown::IpPrefix(false)
+        | string_rules::WellKnown::Ipv4Prefix(false)
+        | string_rules::WellKnown::Ipv6Prefix(false)
+        | string_rules::WellKnown::HostAndPort(false)
+        | string_rules::WellKnown::Ulid(false)
+        | string_rules::WellKnown::ProtobufFqn(false)
+        | string_rules::WellKnown::ProtobufDotFqn(false) => Vec::new(),
     }
 }
 
@@ -452,17 +478,31 @@ fn format_check(
     is_valid: TokenStream,
 ) -> TokenStream {
     let empty_rule_id = meta::well_known_empty_id(format_name);
+    let empty_message = meta::well_known_empty_message(format_name);
     let format_rule_id = meta::well_known_id(format_name);
-    let rule_path = meta::well_known_id(format_name);
+    let format_message = meta::well_known_message(format_name);
 
+    if !meta::well_known_has_empty_rule(format_name) {
+        return quote! {
+            if !(#is_valid) {
+                violations.push(::prost_protovalidate::Violation::new(
+                    #proto_name, #format_rule_id, #format_message,
+                ));
+            }
+        };
+    }
+
+    // The empty variant's rule path is the format's own id.
     quote! {
         if #value_access.is_empty() {
-            violations.push(::prost_protovalidate::Violation::new_constraint(
-                #proto_name, #empty_rule_id, #rule_path,
-            ));
+            let mut violation = ::prost_protovalidate::Violation::new(
+                #proto_name, #empty_rule_id, #empty_message,
+            );
+            violation.set_rule_path(#format_rule_id);
+            violations.push(violation);
         } else if !(#is_valid) {
-            violations.push(::prost_protovalidate::Violation::new_constraint(
-                #proto_name, #format_rule_id, #rule_path,
+            violations.push(::prost_protovalidate::Violation::new(
+                #proto_name, #format_rule_id, #format_message,
             ));
         }
     }

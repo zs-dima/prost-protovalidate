@@ -1,22 +1,14 @@
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost_protovalidate_build::Builder;
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
-}
 
 fn generate_from_proto(
     file_name: &str,
     proto_source: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let temp_root = unique_temp_dir("prost-protovalidate-build-nested");
+    let temp = tempfile::tempdir()?;
+    let temp_root = temp.path();
     let proto_dir = temp_root.join("proto");
     let out_dir = temp_root.join("out");
     fs::create_dir_all(&proto_dir)?;
@@ -50,7 +42,6 @@ fn generate_from_proto(
         .compile()?;
 
     let generated = fs::read_to_string(out_dir.join("validate_impl.rs"))?;
-    let _ = fs::remove_dir_all(temp_root);
     Ok(generated)
 }
 

@@ -13,7 +13,7 @@
 use pretty_assertions::assert_eq;
 use prost_protovalidate::tonic::ValidateRequest;
 use prost_protovalidate::{
-    CompilationError, Error, RuntimeError, Validate, ValidationError, Violation,
+    CompilationError, Error, LimitExceededError, RuntimeError, Validate, ValidationError, Violation,
 };
 
 /// Minimal message type whose validity is governed by a runtime field.
@@ -176,6 +176,18 @@ fn runtime_error_maps_to_internal_with_generic_message() {
     );
 }
 
+/// The message causes the error, so the caller is told to change it; the
+/// cause names the rule and stays on the server.
+#[test]
+fn limit_exceeded_maps_to_invalid_argument_with_generic_message() {
+    let err = LimitExceededError {
+        cause: "implementation-specific cause string".to_string(),
+    };
+    let status: tonic::Status = err.into();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.message(), "message exceeds a validation limit");
+}
+
 #[test]
 fn error_enum_maps_each_variant_to_expected_code() {
     let validation: tonic::Status = Error::Validation(ValidationError::new(vec![Violation::new(
@@ -197,4 +209,10 @@ fn error_enum_maps_each_variant_to_expected_code() {
     })
     .into();
     assert_eq!(runtime.code(), tonic::Code::Internal);
+
+    let limit: tonic::Status = Error::LimitExceeded(LimitExceededError {
+        cause: "x".to_string(),
+    })
+    .into();
+    assert_eq!(limit.code(), tonic::Code::InvalidArgument);
 }

@@ -18,8 +18,8 @@ By default, `prost-protovalidate` evaluates `buf.validate` constraints (includin
 - **CEL Evaluation** — Fully supports compiling and evaluating Common Expression Language (CEL) conditions for cross-field or complex constraints.
 - **Proto as single source of truth** — Define validation rules inside `.proto` files using `buf.validate` and enforce them automatically in Rust.
 - **One library for `prost` and `buffa`** — the same `buf.validate` rules, the same violation output, whichever protobuf runtime generates your types. Select `Builder::backend(Backend::Buffa)` for buffa (`buffa-build`, or a wrapper such as `connectrpc-build`).
-- **Two engines, one rule source** — the runtime `Validator` and the compile-time generator both consume the canonical rule ids/messages in `prost-protovalidate-types::rules_meta`, so they cannot drift; a descriptor-driven parity sweep asserts identical violations across both engines.
-- **Harness-verified conformance** — the runtime engine passes the full upstream protovalidate conformance suite: **2872/2872** tests (protovalidate v1.2.2, 0 expected failures).
+- **Two engines, one rule source** — the runtime `Validator` and the compile-time generator both consume the canonical rule ids/messages in `prost-protovalidate-types::rules_meta`; a descriptor-driven parity sweep asserts identical violations across both engines, and a test requires the sweep to violate every rule id of the schema.
+- **Harness-verified conformance** — the runtime engine passes all **2886/2886** cases of the upstream protovalidate conformance suite (v1.3.0) in the harness's strict mode, which also compares violation message text wherever the corpus states one.
 - **Fail-closed or full-coverage routing** — `fail_on_runtime_only(true)` turns any rule the generator cannot cover into a hard build error (for services that ship no runtime validator); on buffa, `runtime_bridge(true)` instead delegates those messages to the embedded runtime engine for full CEL coverage.
 - **Three footprint tiers** — full (`cel`, default) ⊃ `reflect` (runtime `Validator` without CEL) ⊃ slim (`default-features = false`; build-time validation only, no `prost-reflect` in the graph).
 - **gRPC integration** — optional `tonic` feature maps `ValidationError` to `tonic::Status`, and `tonic-types` attaches `google.rpc.BadRequest` field-level details.
@@ -41,7 +41,7 @@ Add the dependencies to your `Cargo.toml`:
 ```toml
 [dependencies]
 prost = "0.14"
-prost-protovalidate = "0.6"
+prost-protovalidate = "0.7"
 ```
 
 ### Feature Flags
@@ -58,7 +58,7 @@ To keep the runtime `Validator` but disable CEL (removes `cel`, `chrono`,
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false, features = ["reflect"] }
+prost-protovalidate = { version = "0.7", default-features = false, features = ["reflect"] }
 ```
 
 Without `cel`, standard rules (range checks, string constraints, format
@@ -72,7 +72,7 @@ only the `Validate` trait, `Violation`/`ValidationError`, and the
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false }
+prost-protovalidate = { version = "0.7", default-features = false }
 ```
 
 ### Usage
@@ -118,11 +118,12 @@ validator.validate(&request)?;
 
 ## Compatibility
 
-| prost-protovalidate | prost | prost-reflect | MSRV |
-| ------------------- | ----- | ------------- | ---- |
-| 0.6.x               | 0.14  | 0.16          | 1.86 |
-| 0.5.x               | 0.14  | 0.16          | 1.86 |
-| 0.4.x               | 0.14  | 0.16          | 1.86 |
+| prost-protovalidate | protovalidate | prost | prost-reflect | MSRV |
+| ------------------- | ------------- | ----- | ------------- | ---- |
+| 0.7.x               | v1.3.0        | 0.14  | 0.16          | 1.86 |
+| 0.6.x               | v1.2.2        | 0.14  | 0.16          | 1.86 |
+| 0.5.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
+| 0.4.x               | v1.1.1        | 0.14  | 0.16          | 1.86 |
 
 ## Validation Modes
 
@@ -173,6 +174,27 @@ let validator = Validator::new();
 validator.validate(&msg)?;
 ```
 
+CEL rules have the CEL standard library, the strings extension (`lowerAscii`,
+`replace`, `split`, `substring`, `format`, ...) and the protovalidate
+functions, as in the reference Go implementation.
+
+One rule evaluation may perform 1 000 000 comprehension iterations (`all`,
+`exists`, `map`, `filter`), nested ones included; beyond that, validation
+fails with `Error::LimitExceeded`. The limit counts iterations, not time: a
+function called inside a comprehension, such as `x in list`, is one iteration
+whatever it scans. Where a rule scans a repeated field, bound the field with
+`repeated.max_items`. `ValidatorOption::CelIterationLimit` sets the limit
+(`None` removes it):
+
+```rust
+use std::num::NonZeroU64;
+
+use prost_protovalidate::{Validator, ValidatorOption};
+
+let validator =
+    Validator::with_options(&[ValidatorOption::CelIterationLimit(NonZeroU64::new(50_000))]);
+```
+
 ### Runtime validation without CEL (lightweight)
 
 For services that don't use CEL. Disabling the `cel` feature removes `cel`,
@@ -181,7 +203,7 @@ compile-time validators above for a CEL-free dependency tree end to end.
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", default-features = false }
+prost-protovalidate = { version = "0.7", default-features = false }
 ```
 
 Standard rules work normally; messages with CEL rules produce a
@@ -216,7 +238,7 @@ Enable the `tonic` feature to map validation errors to gRPC statuses:
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", features = ["tonic"] }
+prost-protovalidate = { version = "0.7", features = ["tonic"] }
 tonic = "0.14"
 ```
 
@@ -249,13 +271,18 @@ underlying `cause` strings can contain proto field names and CEL internals
 that should not be exposed to untrusted clients. Log the original error
 server-side before converting if you need the full cause.
 
+`LimitExceededError` (`Error::LimitExceeded`, see
+`ValidatorOption::CelIterationLimit`) maps to `Code::InvalidArgument`, also
+with a fixed message: the message itself exceeds the limit, so the same
+message fails the same way on a retry.
+
 Enabling the additional `tonic-types` feature attaches a `google.rpc.BadRequest`
 detail to validation-failure statuses, with one `FieldViolation` per
 violation, so clients can parse field-level errors programmatically:
 
 ```toml
 [dependencies]
-prost-protovalidate = { version = "0.6", features = ["tonic-types"] }
+prost-protovalidate = { version = "0.7", features = ["tonic-types"] }
 ```
 
 ## Build-Time Code Generation
@@ -265,11 +292,11 @@ Add `prost-protovalidate-build` to your build dependencies:
 ```toml
 [dependencies]
 prost = "0.14"
-prost-protovalidate = "0.6"
+prost-protovalidate = "0.7"
 
 [build-dependencies]
 prost-build = "0.14"
-prost-protovalidate-build = "0.6"
+prost-protovalidate-build = "0.7"
 ```
 
 In your `build.rs`:
@@ -322,7 +349,26 @@ make conformance    # conformance suite (requires Go)
 
 ## Conformance
 
-Full conformance with the bufbuild protovalidate test suite (v1.2.2): **2872/2872 tests pass** (0 expected failures).
+The runtime engine passes **2886/2886 cases** of the bufbuild protovalidate test suite (v1.3.0), with no expected failures.
+
+The harness runs with `--strict_message --strict_error`, as the reference Go
+implementation does: the kind of error is compared, and violation message
+text wherever the corpus states one (about 370 expectations in v1.3.0; none
+for message-level CEL rules). The `upstream_messages` test covers the rest
+of the standard rules: every rule id of the schema is violated and its message
+checked against the template in `validate.proto`. Message text follows the
+pinned `validate.proto` and changes when the pin changes.
+
+A `float` rule value is rendered in its shortest form: `gt: 0.1` reads
+`must be greater than 0.1`. CEL has no `float`, so CEL-based implementations
+widen the value to `double` and print `0.10000000149011612`; the corpus
+states no message with a fractional `float` value.
+
+CEL rules, predefined ones included, are checked for two type errors when
+they are compiled: selecting a field the message does not define, and calling
+a member function on a scalar that none of its overloads accepts. Any other
+type error is a runtime error, and only when evaluation reaches it: `&&` and
+`||` can skip the failing operand.
 
 Conformance uses a pinned upstream harness from
 `github.com/bufbuild/protovalidate/tools/protovalidate-conformance`.
@@ -335,13 +381,28 @@ Pinned versions are defined in the repository root `Makefile`:
 ### Upgrade playbook
 
 1. Bump `PROTOVALIDATE_TOOLS_VERSION` and `PROTOVALIDATE_SCHEMA_REF` in `Makefile`.
-2. Sync `validate.proto` using the workflow in
+   The harness needs the Go version named in the upstream `tools/go.mod`
+   (1.26 for v1.3.0).
+2. Sync `validate.proto` and `harness.proto` using the workflow in
    `crates/prost-protovalidate-types/SYNC.md`.
-3. Run conformance and update `expected_failures.yaml` with any new failures:
-   - `make conformance`
-4. Run regression tests:
+3. Build and run the tests:
    - `cargo test --all-features`
-5. Commit version bump and `expected_failures.yaml` changes together.
+
+   A well-known format added upstream fails to compile in both engines until
+   it is handled. A rule id added upstream fails the `upstream_messages` test
+   until a sweep vector violates it, and a rule field fails the `rule_coverage` test
+   until `crates/prost-protovalidate-tests/proto/parity.proto` uses it; the
+   parity sweep then compares both engines on it.
+4. Run conformance; fix message text in
+   `crates/prost-protovalidate-types/src/rules_meta.rs` and update
+   `expected_failures.yaml` with any failure that stays:
+   - `make conformance`
+5. Set `CONFORMANCE_TOTAL` and `CONFORMANCE_PASSED` in `Makefile` and the case
+   count in both READMEs to the numbers the harness prints, then verify them:
+   - `make conformance-count`
+6. Run the full gate:
+   - `make pre-commit`
+7. Commit version bump and `expected_failures.yaml` changes together.
 
 ## License
 

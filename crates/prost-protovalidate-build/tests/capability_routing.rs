@@ -7,24 +7,35 @@
 //! offending message has no `impl Validate` block.
 
 use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
 
 use prost_protovalidate_build::Builder;
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock must be after unix epoch")
-        .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+/// The include directory of the vendored `validate.proto`.
+fn vendored_schema_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("prost-protovalidate-types")
+        .join("proto")
 }
 
 fn generate_from_proto(
     file_name: &str,
     proto_source: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let temp_root = unique_temp_dir("prost-protovalidate-build-capability");
+    generate(file_name, proto_source, &vendored_schema_dir(), false)
+}
+
+/// Compile `proto_source` against the `validate.proto` under `schema_dir`
+/// and run the generator over the descriptor set.
+fn generate(
+    file_name: &str,
+    proto_source: &str,
+    schema_dir: &Path,
+    fail_on_runtime_only: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let temp_root = temp.path();
     let proto_dir = temp_root.join("proto");
     let out_dir = temp_root.join("out");
     fs::create_dir_all(&proto_dir)?;
@@ -36,10 +47,6 @@ fn generate_from_proto(
     let descriptor_path = out_dir.join("file_descriptor_set.bin");
     let prost_out_dir = out_dir.join("prost_out");
     fs::create_dir_all(&prost_out_dir)?;
-    let validate_proto_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("prost-protovalidate-types")
-        .join("proto");
 
     prost_build::Config::new()
         .out_dir(&prost_out_dir)
@@ -48,17 +55,17 @@ fn generate_from_proto(
             &[proto_path.to_string_lossy().as_ref()],
             &[
                 proto_dir.to_string_lossy().as_ref(),
-                validate_proto_dir.to_string_lossy().as_ref(),
+                schema_dir.to_string_lossy().as_ref(),
             ],
         )?;
 
     Builder::new()
         .file_descriptor_set_path(&descriptor_path)?
         .out_dir(&out_dir)
+        .fail_on_runtime_only(fail_on_runtime_only)
         .compile()?;
 
     let generated = fs::read_to_string(out_dir.join("validate_impl.rs"))?;
-    let _ = fs::remove_dir_all(temp_root);
     Ok(generated)
 }
 
@@ -283,7 +290,8 @@ fn extern_path_message_gets_no_impl() -> Result<(), Box<dyn std::error::Error>> 
     // crate via `Builder::extern_path`, codegen cannot legally emit
     // `impl prost_protovalidate::Validate for ::other_crate::…` (orphan
     // rule). The owning crate is responsible for validation.
-    let temp_root = unique_temp_dir("prost-protovalidate-build-extern");
+    let temp = tempfile::tempdir()?;
+    let temp_root = temp.path();
     let proto_dir = temp_root.join("proto");
     let out_dir = temp_root.join("out");
     fs::create_dir_all(&proto_dir)?;
@@ -326,7 +334,6 @@ message ExternedThing {
         .compile()?;
 
     let generated = fs::read_to_string(out_dir.join("validate_impl.rs"))?;
-    let _ = fs::remove_dir_all(temp_root);
 
     assert!(
         !generated.contains("ExternedThing"),
@@ -449,6 +456,74 @@ message Proto2Required {
         !generated.contains("self.mandatory.is_none()"),
         "proto2 required scalar must not emit is_none() on bare T.\n\nGenerated:\n{generated}",
     );
+
+    Ok(())
+}
+
+/// A descriptor set compiled against a newer `validate.proto` carries rule
+/// fields this generator does not define. Decoding into the typed rules
+/// drops them, so the message goes to the runtime validator, which reports
+/// them.
+#[test]
+fn rules_of_a_newer_schema_are_routed_to_runtime() -> Result<(), Box<dyn std::error::Error>> {
+    let schema_path = Path::new("buf").join("validate").join("validate.proto");
+    let mut newer = fs::read_to_string(vendored_schema_dir().join(&schema_path))?;
+    for message in ["StringRules", "MessageRules", "OneofRules"] {
+        let head = format!("message {message} {{");
+        assert!(newer.contains(&head), "validate.proto defines {message}");
+        newer = newer.replacen(
+            &head,
+            &format!("{head}\n  optional bool newer_rule = 999;"),
+            1,
+        );
+    }
+    let newer_dir = tempfile::tempdir()?;
+    let newer_path = newer_dir.path().join(&schema_path);
+    fs::create_dir_all(newer_path.parent().expect("the path has a parent"))?;
+    fs::write(&newer_path, newer)?;
+
+    let source = r#"syntax = "proto3";
+package newer;
+import "buf/validate/validate.proto";
+
+message FieldRule {
+  string name = 1 [(buf.validate.field).string.newer_rule = true];
+}
+
+message MessageRule {
+  option (buf.validate.message).newer_rule = true;
+  string name = 1;
+}
+
+message OneofRule {
+  oneof choice {
+    option (buf.validate.oneof).newer_rule = true;
+    string name = 1;
+  }
+}
+
+message Known {
+  string name = 1 [(buf.validate.field).string.min_len = 1];
+}
+"#;
+
+    let generated = generate("newer.proto", source, newer_dir.path(), false)?;
+    for message in ["FieldRule", "MessageRule", "OneofRule"] {
+        assert!(
+            !generated.contains(&format!(
+                "impl ::prost_protovalidate::Validate for newer::{message}"
+            )),
+            "{message} carries a rule the generator does not define and must route to runtime.\n\nGenerated:\n{generated}",
+        );
+    }
+    assert!(
+        generated.contains("impl ::prost_protovalidate::Validate for newer::Known"),
+        "a message with defined rules only is still generated.\n\nGenerated:\n{generated}",
+    );
+
+    let error = generate("newer.proto", source, newer_dir.path(), true)
+        .expect_err("fail_on_runtime_only rejects a message routed to runtime");
+    assert!(error.to_string().contains("does not define"), "{error}");
 
     Ok(())
 }

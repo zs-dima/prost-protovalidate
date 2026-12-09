@@ -152,6 +152,8 @@ message StringWellKnown {
   string uri      = 4 [(buf.validate.field).string.uri = true];
   string uuid     = 5 [(buf.validate.field).string.uuid = true];
   string ulid     = 6 [(buf.validate.field).string.ulid = true];
+  // Strict by default: RFC 7230 token characters only, so `,` is rejected.
+  string header_name = 7 [(buf.validate.field).string.well_known_regex = KNOWN_REGEX_HTTP_HEADER_NAME];
 }
 
 // Bytes-rule matrix the original parity message did not cover.
@@ -257,15 +259,20 @@ message BytesPatternRaw {
   bytes value = 1 [(buf.validate.field).bytes.pattern = "^[A-Z]+$"];
 }
 
-// Float / double NaN, Infinity and the `finite` rule. Regression guard for
-// codegen parity with runtime — NaN must produce the runtime's range
-// violation (empty message, `<prefix>.<bound>` rule id, `<prefix>.<bound>`
-// rule path) and `finite = true` + NaN/Inf must produce a `<prefix>.finite`
-// violation. Without the codegen NaN guard, NaN passed every comparison.
+// `pattern` is unanchored: it matches anywhere in the value, as CEL
+// `matches` does. Pinned by the protovalidate v1.3.0 conformance corpus.
+message PatternUnanchored {
+  string text = 1 [(buf.validate.field).string.pattern = "\\S"];
+  bytes  raw  = 2 [(buf.validate.field).bytes.pattern = "\\S"];
+}
+
+// Float / double NaN, Infinity and the `finite` rule. NaN violates every
+// range rule with that rule's own id, path and message (every comparison
+// with NaN is false, so a bound check alone would accept it), and
+// `finite = true` + NaN/Inf yields a `<prefix>.finite` violation in addition.
 //
-// Every distinct `<prefix>.<bound>` rule id emitted by
-// `nan_range_rule_id_and_path` has at least one field below, so codegen
-// regressions on any single bound combination trip a parity test.
+// Every bound combination has at least one field below, so a regression on
+// any single combination trips a parity test.
 message FloatFiniteRules {
   // Two-bound inclusive (gt < lt): NaN should yield `float.gte_lte`.
   float    range_f       = 1 [(buf.validate.field).float    = { gte: 0.0, lte: 100.0 }];
@@ -273,8 +280,8 @@ message FloatFiniteRules {
   double   gt_only_d     = 2 [(buf.validate.field).double.gt = 0.0];
   // Finite required, no range — Inf/NaN should yield `float.finite`.
   float    finite_f      = 3 [(buf.validate.field).float.finite = true];
-  // Finite required + range — finite check wins; runtime emits only
-  // `double.finite` and codegen must do the same (no extra range violation).
+  // Finite required + range — the rules are independent: NaN and
+  // Infinity yield both `double.finite` and the range violation.
   double   finite_range  = 4 [(buf.validate.field).double = {
     finite: true,
     gte: 0.0,
@@ -392,13 +399,299 @@ message AnyTypeUrl {
   }];
 }
 
-// Equal combined bounds: gte==lte is inclusive (exactly N), gt==lt is
-// exclusive (everything except N). Regression guard for the codegen-time
-// inclusive/exclusive selection in rules_meta::numeric::range_rule — the
-// pre-rules_meta generated code used a uniform strict `<` and accepted
-// every value for gte==lte.
+// Equal combined bounds select the inclusive rule, as the schema's CEL does
+// (`rules.lt >= rules.gt`): gte==lte accepts exactly N, and a strict side
+// leaves no value that passes.
 message EqualRangeBounds {
   int32 exactly_five = 1 [(buf.validate.field).int32 = { gte: 5, lte: 5 }];
-  int32 never_five   = 2 [(buf.validate.field).int32 = { gt: 5, lt: 5 }];
+  int32 no_value     = 2 [(buf.validate.field).int32 = { gt: 5, lt: 5 }];
   float exactly_one  = 3 [(buf.validate.field).float = { gte: 1.0, lte: 1.0 }];
+}
+
+// Infinite and NaN rule values. The generator cannot write them as float
+// literals. A NaN bound beside another bound leaves no range rule, as in
+// the schema's CEL.
+message NonFiniteRuleValues {
+  double lt_inf     = 1 [(buf.validate.field).double.lt = inf];
+  float  gt_neg_inf = 2 [(buf.validate.field).float.gt = -inf];
+  double in_inf     = 3 [(buf.validate.field).double = { in: [inf, 1.5] }];
+  float  not_in_inf = 4 [(buf.validate.field).float = { not_in: [-inf] }];
+  float  nan_bound  = 5 [(buf.validate.field).float = { gt: nan, lt: 5 }];
+  double gt_nan     = 6 [(buf.validate.field).double.gt = nan];
+}
+
+// The messages below complete rule coverage: with them every rule field of
+// the vendored schema is set somewhere in this file, which
+// `tests/rule_coverage.rs` requires. The descriptor-driven sweep then
+// compares both engines on each rule.
+
+// Every numeric type with every rule shape: `const`, exclusive bounds,
+// inclusive bounds, `in`, `not_in`.
+message NumericRuleMatrix {
+  int32    int32_const     =  1 [(buf.validate.field).int32 = { const: 7 }];
+  int32    int32_open      =  2 [(buf.validate.field).int32 = { gt: 1, lt: 10 }];
+  int32    int32_closed    =  3 [(buf.validate.field).int32 = { gte: 1, lte: 10 }];
+  int32    int32_in        =  4 [(buf.validate.field).int32 = { in: [2, 3] }];
+  int32    int32_not_in    =  5 [(buf.validate.field).int32 = { not_in: [0] }];
+  int64    int64_const     =  6 [(buf.validate.field).int64 = { const: 7 }];
+  int64    int64_open      =  7 [(buf.validate.field).int64 = { gt: 1, lt: 10 }];
+  int64    int64_closed    =  8 [(buf.validate.field).int64 = { gte: 1, lte: 10 }];
+  int64    int64_in        =  9 [(buf.validate.field).int64 = { in: [2, 3] }];
+  int64    int64_not_in    = 10 [(buf.validate.field).int64 = { not_in: [0] }];
+  uint32   uint32_const    = 11 [(buf.validate.field).uint32 = { const: 7 }];
+  uint32   uint32_open     = 12 [(buf.validate.field).uint32 = { gt: 1, lt: 10 }];
+  uint32   uint32_closed   = 13 [(buf.validate.field).uint32 = { gte: 1, lte: 10 }];
+  uint32   uint32_in       = 14 [(buf.validate.field).uint32 = { in: [2, 3] }];
+  uint32   uint32_not_in   = 15 [(buf.validate.field).uint32 = { not_in: [0] }];
+  uint64   uint64_const    = 16 [(buf.validate.field).uint64 = { const: 7 }];
+  uint64   uint64_open     = 17 [(buf.validate.field).uint64 = { gt: 1, lt: 10 }];
+  uint64   uint64_closed   = 18 [(buf.validate.field).uint64 = { gte: 1, lte: 10 }];
+  uint64   uint64_in       = 19 [(buf.validate.field).uint64 = { in: [2, 3] }];
+  uint64   uint64_not_in   = 20 [(buf.validate.field).uint64 = { not_in: [0] }];
+  sint32   sint32_const    = 21 [(buf.validate.field).sint32 = { const: 7 }];
+  sint32   sint32_open     = 22 [(buf.validate.field).sint32 = { gt: 1, lt: 10 }];
+  sint32   sint32_closed   = 23 [(buf.validate.field).sint32 = { gte: 1, lte: 10 }];
+  sint32   sint32_in       = 24 [(buf.validate.field).sint32 = { in: [2, 3] }];
+  sint32   sint32_not_in   = 25 [(buf.validate.field).sint32 = { not_in: [0] }];
+  sint64   sint64_const    = 26 [(buf.validate.field).sint64 = { const: 7 }];
+  sint64   sint64_open     = 27 [(buf.validate.field).sint64 = { gt: 1, lt: 10 }];
+  sint64   sint64_closed   = 28 [(buf.validate.field).sint64 = { gte: 1, lte: 10 }];
+  sint64   sint64_in       = 29 [(buf.validate.field).sint64 = { in: [2, 3] }];
+  sint64   sint64_not_in   = 30 [(buf.validate.field).sint64 = { not_in: [0] }];
+  fixed32  fixed32_const   = 31 [(buf.validate.field).fixed32 = { const: 7 }];
+  fixed32  fixed32_open    = 32 [(buf.validate.field).fixed32 = { gt: 1, lt: 10 }];
+  fixed32  fixed32_closed  = 33 [(buf.validate.field).fixed32 = { gte: 1, lte: 10 }];
+  fixed32  fixed32_in      = 34 [(buf.validate.field).fixed32 = { in: [2, 3] }];
+  fixed32  fixed32_not_in  = 35 [(buf.validate.field).fixed32 = { not_in: [0] }];
+  fixed64  fixed64_const   = 36 [(buf.validate.field).fixed64 = { const: 7 }];
+  fixed64  fixed64_open    = 37 [(buf.validate.field).fixed64 = { gt: 1, lt: 10 }];
+  fixed64  fixed64_closed  = 38 [(buf.validate.field).fixed64 = { gte: 1, lte: 10 }];
+  fixed64  fixed64_in      = 39 [(buf.validate.field).fixed64 = { in: [2, 3] }];
+  fixed64  fixed64_not_in  = 40 [(buf.validate.field).fixed64 = { not_in: [0] }];
+  sfixed32 sfixed32_const  = 41 [(buf.validate.field).sfixed32 = { const: 7 }];
+  sfixed32 sfixed32_open   = 42 [(buf.validate.field).sfixed32 = { gt: 1, lt: 10 }];
+  sfixed32 sfixed32_closed = 43 [(buf.validate.field).sfixed32 = { gte: 1, lte: 10 }];
+  sfixed32 sfixed32_in     = 44 [(buf.validate.field).sfixed32 = { in: [2, 3] }];
+  sfixed32 sfixed32_not_in = 45 [(buf.validate.field).sfixed32 = { not_in: [0] }];
+  sfixed64 sfixed64_const  = 46 [(buf.validate.field).sfixed64 = { const: 7 }];
+  sfixed64 sfixed64_open   = 47 [(buf.validate.field).sfixed64 = { gt: 1, lt: 10 }];
+  sfixed64 sfixed64_closed = 48 [(buf.validate.field).sfixed64 = { gte: 1, lte: 10 }];
+  sfixed64 sfixed64_in     = 49 [(buf.validate.field).sfixed64 = { in: [2, 3] }];
+  sfixed64 sfixed64_not_in = 50 [(buf.validate.field).sfixed64 = { not_in: [0] }];
+  float    float_const     = 51 [(buf.validate.field).float = { const: 7.5 }];
+  float    float_open      = 52 [(buf.validate.field).float = { gt: 1.5, lt: 10.5 }];
+  float    float_closed    = 53 [(buf.validate.field).float = { gte: 1.5, lte: 10.5 }];
+  float    float_in        = 54 [(buf.validate.field).float = { in: [2.5, 3.5] }];
+  float    float_not_in    = 55 [(buf.validate.field).float = { not_in: [0.5] }];
+  double   double_const    = 56 [(buf.validate.field).double = { const: 7.5 }];
+  double   double_open     = 57 [(buf.validate.field).double = { gt: 1.5, lt: 10.5 }];
+  double   double_closed   = 58 [(buf.validate.field).double = { gte: 1.5, lte: 10.5 }];
+  double   double_in       = 59 [(buf.validate.field).double = { in: [2.5, 3.5] }];
+  double   double_not_in   = 60 [(buf.validate.field).double = { not_in: [0.5] }];
+}
+
+// String and bytes formats no other message uses.
+message FormatRuleMatrix {
+  string ip                  =  1 [(buf.validate.field).string.ip = true];
+  string address             =  2 [(buf.validate.field).string.address = true];
+  string host_and_port       =  3 [(buf.validate.field).string.host_and_port = true];
+  string ip_with_prefixlen   =  4 [(buf.validate.field).string.ip_with_prefixlen = true];
+  string ipv4_with_prefixlen =  5 [(buf.validate.field).string.ipv4_with_prefixlen = true];
+  string ipv6_with_prefixlen =  6 [(buf.validate.field).string.ipv6_with_prefixlen = true];
+  string ip_prefix           =  7 [(buf.validate.field).string.ip_prefix = true];
+  string ipv4_prefix         =  8 [(buf.validate.field).string.ipv4_prefix = true];
+  string ipv6_prefix         =  9 [(buf.validate.field).string.ipv6_prefix = true];
+  string tuuid               = 10 [(buf.validate.field).string.tuuid = true];
+  string uri_ref             = 11 [(buf.validate.field).string.uri_ref = true];
+  string protobuf_fqn        = 12 [(buf.validate.field).string.protobuf_fqn = true];
+  string protobuf_dot_fqn    = 13 [(buf.validate.field).string.protobuf_dot_fqn = true];
+  // `strict: false` selects the loose header-value check.
+  string header_value_loose  = 14 [(buf.validate.field).string = {
+    well_known_regex: KNOWN_REGEX_HTTP_HEADER_VALUE,
+    strict: false
+  }];
+  string len_bytes           = 15 [(buf.validate.field).string.len_bytes = 4];
+  bytes  bytes_const         = 16 [(buf.validate.field).bytes.const = "\x00\x99"];
+  bytes  bytes_ip            = 17 [(buf.validate.field).bytes.ip = true];
+  bytes  bytes_ipv4          = 18 [(buf.validate.field).bytes.ipv4 = true];
+  bytes  bytes_ipv6          = 19 [(buf.validate.field).bytes.ipv6 = true];
+  bytes  bytes_uuid          = 20 [(buf.validate.field).bytes.uuid = true];
+}
+
+// Duration, timestamp, enum and map rules no other message uses.
+message MiscRuleMatrix {
+  google.protobuf.Duration  dur_lt      = 1 [(buf.validate.field).duration.lt = { seconds: 10 }];
+  google.protobuf.Duration  dur_in      = 2 [(buf.validate.field).duration = {
+    in: [{ seconds: 1 }, { seconds: 2, nanos: 500000000 }]
+  }];
+  google.protobuf.Duration  dur_not_in  = 3 [(buf.validate.field).duration = {
+    not_in: [{ seconds: 3 }]
+  }];
+  google.protobuf.Timestamp ts_gt       = 4 [(buf.validate.field).timestamp.gt = { seconds: 100 }];
+  Status                    enum_const  = 5 [(buf.validate.field).enum.const = 1];
+  Status                    enum_in     = 6 [(buf.validate.field).enum = { in: [1, 2] }];
+  Status                    enum_not_in = 7 [(buf.validate.field).enum = { not_in: [0] }];
+  map<string, int32>        pairs       = 8 [(buf.validate.field).map = { min_pairs: 1, max_pairs: 2 }];
+}
+
+// Range rule ids: a bound pair resolves to one rule id (`gt` + `lte` is
+// `<type>.gt_lte`; with `gt` above `lte` it is `<type>.gt_lte_exclusive`), so
+// a rule field being set somewhere does not cover the ids. With the messages
+// below the sweep violates every range id of the schema, which
+// `tests/upstream_messages.rs` requires. `NumericRuleMatrix` holds `gt_lt`
+// and `gte_lte` for the numeric types.
+message RangeMatrixSigned {
+  int32 int32_gt = 1 [(buf.validate.field).int32 = { gt: 1 }];
+  int32 int32_gte = 2 [(buf.validate.field).int32 = { gte: 1 }];
+  int32 int32_lt = 3 [(buf.validate.field).int32 = { lt: 10 }];
+  int32 int32_lte = 4 [(buf.validate.field).int32 = { lte: 10 }];
+  int32 int32_gt_lte = 5 [(buf.validate.field).int32 = { gt: 1, lte: 10 }];
+  int32 int32_gte_lt = 6 [(buf.validate.field).int32 = { gte: 1, lt: 10 }];
+  int32 int32_gt_lt_exclusive = 7 [(buf.validate.field).int32 = { gt: 10, lt: 1 }];
+  int32 int32_gt_lte_exclusive = 8 [(buf.validate.field).int32 = { gt: 10, lte: 1 }];
+  int32 int32_gte_lt_exclusive = 9 [(buf.validate.field).int32 = { gte: 10, lt: 1 }];
+  int32 int32_gte_lte_exclusive = 10 [(buf.validate.field).int32 = { gte: 10, lte: 1 }];
+  int64 int64_gt = 11 [(buf.validate.field).int64 = { gt: 1 }];
+  int64 int64_gte = 12 [(buf.validate.field).int64 = { gte: 1 }];
+  int64 int64_lt = 13 [(buf.validate.field).int64 = { lt: 10 }];
+  int64 int64_lte = 14 [(buf.validate.field).int64 = { lte: 10 }];
+  int64 int64_gt_lte = 15 [(buf.validate.field).int64 = { gt: 1, lte: 10 }];
+  int64 int64_gte_lt = 16 [(buf.validate.field).int64 = { gte: 1, lt: 10 }];
+  int64 int64_gt_lt_exclusive = 17 [(buf.validate.field).int64 = { gt: 10, lt: 1 }];
+  int64 int64_gt_lte_exclusive = 18 [(buf.validate.field).int64 = { gt: 10, lte: 1 }];
+  int64 int64_gte_lt_exclusive = 19 [(buf.validate.field).int64 = { gte: 10, lt: 1 }];
+  int64 int64_gte_lte_exclusive = 20 [(buf.validate.field).int64 = { gte: 10, lte: 1 }];
+  sint32 sint32_gt = 21 [(buf.validate.field).sint32 = { gt: 1 }];
+  sint32 sint32_gte = 22 [(buf.validate.field).sint32 = { gte: 1 }];
+  sint32 sint32_lt = 23 [(buf.validate.field).sint32 = { lt: 10 }];
+  sint32 sint32_lte = 24 [(buf.validate.field).sint32 = { lte: 10 }];
+  sint32 sint32_gt_lte = 25 [(buf.validate.field).sint32 = { gt: 1, lte: 10 }];
+  sint32 sint32_gte_lt = 26 [(buf.validate.field).sint32 = { gte: 1, lt: 10 }];
+  sint32 sint32_gt_lt_exclusive = 27 [(buf.validate.field).sint32 = { gt: 10, lt: 1 }];
+  sint32 sint32_gt_lte_exclusive = 28 [(buf.validate.field).sint32 = { gt: 10, lte: 1 }];
+  sint32 sint32_gte_lt_exclusive = 29 [(buf.validate.field).sint32 = { gte: 10, lt: 1 }];
+  sint32 sint32_gte_lte_exclusive = 30 [(buf.validate.field).sint32 = { gte: 10, lte: 1 }];
+  sint64 sint64_gt = 31 [(buf.validate.field).sint64 = { gt: 1 }];
+  sint64 sint64_gte = 32 [(buf.validate.field).sint64 = { gte: 1 }];
+  sint64 sint64_lt = 33 [(buf.validate.field).sint64 = { lt: 10 }];
+  sint64 sint64_lte = 34 [(buf.validate.field).sint64 = { lte: 10 }];
+  sint64 sint64_gt_lte = 35 [(buf.validate.field).sint64 = { gt: 1, lte: 10 }];
+  sint64 sint64_gte_lt = 36 [(buf.validate.field).sint64 = { gte: 1, lt: 10 }];
+  sint64 sint64_gt_lt_exclusive = 37 [(buf.validate.field).sint64 = { gt: 10, lt: 1 }];
+  sint64 sint64_gt_lte_exclusive = 38 [(buf.validate.field).sint64 = { gt: 10, lte: 1 }];
+  sint64 sint64_gte_lt_exclusive = 39 [(buf.validate.field).sint64 = { gte: 10, lt: 1 }];
+  sint64 sint64_gte_lte_exclusive = 40 [(buf.validate.field).sint64 = { gte: 10, lte: 1 }];
+  sfixed32 sfixed32_gt = 41 [(buf.validate.field).sfixed32 = { gt: 1 }];
+  sfixed32 sfixed32_gte = 42 [(buf.validate.field).sfixed32 = { gte: 1 }];
+  sfixed32 sfixed32_lt = 43 [(buf.validate.field).sfixed32 = { lt: 10 }];
+  sfixed32 sfixed32_lte = 44 [(buf.validate.field).sfixed32 = { lte: 10 }];
+  sfixed32 sfixed32_gt_lte = 45 [(buf.validate.field).sfixed32 = { gt: 1, lte: 10 }];
+  sfixed32 sfixed32_gte_lt = 46 [(buf.validate.field).sfixed32 = { gte: 1, lt: 10 }];
+  sfixed32 sfixed32_gt_lt_exclusive = 47 [(buf.validate.field).sfixed32 = { gt: 10, lt: 1 }];
+  sfixed32 sfixed32_gt_lte_exclusive = 48 [(buf.validate.field).sfixed32 = { gt: 10, lte: 1 }];
+  sfixed32 sfixed32_gte_lt_exclusive = 49 [(buf.validate.field).sfixed32 = { gte: 10, lt: 1 }];
+  sfixed32 sfixed32_gte_lte_exclusive = 50 [(buf.validate.field).sfixed32 = { gte: 10, lte: 1 }];
+  sfixed64 sfixed64_gt = 51 [(buf.validate.field).sfixed64 = { gt: 1 }];
+  sfixed64 sfixed64_gte = 52 [(buf.validate.field).sfixed64 = { gte: 1 }];
+  sfixed64 sfixed64_lt = 53 [(buf.validate.field).sfixed64 = { lt: 10 }];
+  sfixed64 sfixed64_lte = 54 [(buf.validate.field).sfixed64 = { lte: 10 }];
+  sfixed64 sfixed64_gt_lte = 55 [(buf.validate.field).sfixed64 = { gt: 1, lte: 10 }];
+  sfixed64 sfixed64_gte_lt = 56 [(buf.validate.field).sfixed64 = { gte: 1, lt: 10 }];
+  sfixed64 sfixed64_gt_lt_exclusive = 57 [(buf.validate.field).sfixed64 = { gt: 10, lt: 1 }];
+  sfixed64 sfixed64_gt_lte_exclusive = 58 [(buf.validate.field).sfixed64 = { gt: 10, lte: 1 }];
+  sfixed64 sfixed64_gte_lt_exclusive = 59 [(buf.validate.field).sfixed64 = { gte: 10, lt: 1 }];
+  sfixed64 sfixed64_gte_lte_exclusive = 60 [(buf.validate.field).sfixed64 = { gte: 10, lte: 1 }];
+}
+
+message RangeMatrixUnsigned {
+  uint32 uint32_gt = 1 [(buf.validate.field).uint32 = { gt: 1 }];
+  uint32 uint32_gte = 2 [(buf.validate.field).uint32 = { gte: 1 }];
+  uint32 uint32_lt = 3 [(buf.validate.field).uint32 = { lt: 10 }];
+  uint32 uint32_lte = 4 [(buf.validate.field).uint32 = { lte: 10 }];
+  uint32 uint32_gt_lte = 5 [(buf.validate.field).uint32 = { gt: 1, lte: 10 }];
+  uint32 uint32_gte_lt = 6 [(buf.validate.field).uint32 = { gte: 1, lt: 10 }];
+  uint32 uint32_gt_lt_exclusive = 7 [(buf.validate.field).uint32 = { gt: 10, lt: 1 }];
+  uint32 uint32_gt_lte_exclusive = 8 [(buf.validate.field).uint32 = { gt: 10, lte: 1 }];
+  uint32 uint32_gte_lt_exclusive = 9 [(buf.validate.field).uint32 = { gte: 10, lt: 1 }];
+  uint32 uint32_gte_lte_exclusive = 10 [(buf.validate.field).uint32 = { gte: 10, lte: 1 }];
+  uint64 uint64_gt = 11 [(buf.validate.field).uint64 = { gt: 1 }];
+  uint64 uint64_gte = 12 [(buf.validate.field).uint64 = { gte: 1 }];
+  uint64 uint64_lt = 13 [(buf.validate.field).uint64 = { lt: 10 }];
+  uint64 uint64_lte = 14 [(buf.validate.field).uint64 = { lte: 10 }];
+  uint64 uint64_gt_lte = 15 [(buf.validate.field).uint64 = { gt: 1, lte: 10 }];
+  uint64 uint64_gte_lt = 16 [(buf.validate.field).uint64 = { gte: 1, lt: 10 }];
+  uint64 uint64_gt_lt_exclusive = 17 [(buf.validate.field).uint64 = { gt: 10, lt: 1 }];
+  uint64 uint64_gt_lte_exclusive = 18 [(buf.validate.field).uint64 = { gt: 10, lte: 1 }];
+  uint64 uint64_gte_lt_exclusive = 19 [(buf.validate.field).uint64 = { gte: 10, lt: 1 }];
+  uint64 uint64_gte_lte_exclusive = 20 [(buf.validate.field).uint64 = { gte: 10, lte: 1 }];
+  fixed32 fixed32_gt = 21 [(buf.validate.field).fixed32 = { gt: 1 }];
+  fixed32 fixed32_gte = 22 [(buf.validate.field).fixed32 = { gte: 1 }];
+  fixed32 fixed32_lt = 23 [(buf.validate.field).fixed32 = { lt: 10 }];
+  fixed32 fixed32_lte = 24 [(buf.validate.field).fixed32 = { lte: 10 }];
+  fixed32 fixed32_gt_lte = 25 [(buf.validate.field).fixed32 = { gt: 1, lte: 10 }];
+  fixed32 fixed32_gte_lt = 26 [(buf.validate.field).fixed32 = { gte: 1, lt: 10 }];
+  fixed32 fixed32_gt_lt_exclusive = 27 [(buf.validate.field).fixed32 = { gt: 10, lt: 1 }];
+  fixed32 fixed32_gt_lte_exclusive = 28 [(buf.validate.field).fixed32 = { gt: 10, lte: 1 }];
+  fixed32 fixed32_gte_lt_exclusive = 29 [(buf.validate.field).fixed32 = { gte: 10, lt: 1 }];
+  fixed32 fixed32_gte_lte_exclusive = 30 [(buf.validate.field).fixed32 = { gte: 10, lte: 1 }];
+  fixed64 fixed64_gt = 31 [(buf.validate.field).fixed64 = { gt: 1 }];
+  fixed64 fixed64_gte = 32 [(buf.validate.field).fixed64 = { gte: 1 }];
+  fixed64 fixed64_lt = 33 [(buf.validate.field).fixed64 = { lt: 10 }];
+  fixed64 fixed64_lte = 34 [(buf.validate.field).fixed64 = { lte: 10 }];
+  fixed64 fixed64_gt_lte = 35 [(buf.validate.field).fixed64 = { gt: 1, lte: 10 }];
+  fixed64 fixed64_gte_lt = 36 [(buf.validate.field).fixed64 = { gte: 1, lt: 10 }];
+  fixed64 fixed64_gt_lt_exclusive = 37 [(buf.validate.field).fixed64 = { gt: 10, lt: 1 }];
+  fixed64 fixed64_gt_lte_exclusive = 38 [(buf.validate.field).fixed64 = { gt: 10, lte: 1 }];
+  fixed64 fixed64_gte_lt_exclusive = 39 [(buf.validate.field).fixed64 = { gte: 10, lt: 1 }];
+  fixed64 fixed64_gte_lte_exclusive = 40 [(buf.validate.field).fixed64 = { gte: 10, lte: 1 }];
+}
+
+message RangeMatrixFloat {
+  float float_gt = 1 [(buf.validate.field).float = { gt: 1.5 }];
+  float float_gte = 2 [(buf.validate.field).float = { gte: 1.5 }];
+  float float_lt = 3 [(buf.validate.field).float = { lt: 10.5 }];
+  float float_lte = 4 [(buf.validate.field).float = { lte: 10.5 }];
+  float float_gt_lte = 5 [(buf.validate.field).float = { gt: 1.5, lte: 10.5 }];
+  float float_gte_lt = 6 [(buf.validate.field).float = { gte: 1.5, lt: 10.5 }];
+  float float_gt_lt_exclusive = 7 [(buf.validate.field).float = { gt: 10.5, lt: 1.5 }];
+  float float_gt_lte_exclusive = 8 [(buf.validate.field).float = { gt: 10.5, lte: 1.5 }];
+  float float_gte_lt_exclusive = 9 [(buf.validate.field).float = { gte: 10.5, lt: 1.5 }];
+  float float_gte_lte_exclusive = 10 [(buf.validate.field).float = { gte: 10.5, lte: 1.5 }];
+  double double_gt = 11 [(buf.validate.field).double = { gt: 1.5 }];
+  double double_gte = 12 [(buf.validate.field).double = { gte: 1.5 }];
+  double double_lt = 13 [(buf.validate.field).double = { lt: 10.5 }];
+  double double_lte = 14 [(buf.validate.field).double = { lte: 10.5 }];
+  double double_gt_lte = 15 [(buf.validate.field).double = { gt: 1.5, lte: 10.5 }];
+  double double_gte_lt = 16 [(buf.validate.field).double = { gte: 1.5, lt: 10.5 }];
+  double double_gt_lt_exclusive = 17 [(buf.validate.field).double = { gt: 10.5, lt: 1.5 }];
+  double double_gt_lte_exclusive = 18 [(buf.validate.field).double = { gt: 10.5, lte: 1.5 }];
+  double double_gte_lt_exclusive = 19 [(buf.validate.field).double = { gte: 10.5, lt: 1.5 }];
+  double double_gte_lte_exclusive = 20 [(buf.validate.field).double = { gte: 10.5, lte: 1.5 }];
+}
+
+message RangeMatrixTime {
+  google.protobuf.Duration duration_gt = 1 [(buf.validate.field).duration = { gt: { seconds: 100 } }];
+  google.protobuf.Duration duration_gte = 2 [(buf.validate.field).duration = { gte: { seconds: 100 } }];
+  google.protobuf.Duration duration_lt = 3 [(buf.validate.field).duration = { lt: { seconds: 200 } }];
+  google.protobuf.Duration duration_lte = 4 [(buf.validate.field).duration = { lte: { seconds: 200 } }];
+  google.protobuf.Duration duration_gt_lte = 5 [(buf.validate.field).duration = { gt: { seconds: 100 }, lte: { seconds: 200 } }];
+  google.protobuf.Duration duration_gte_lt = 6 [(buf.validate.field).duration = { gte: { seconds: 100 }, lt: { seconds: 200 } }];
+  google.protobuf.Duration duration_gt_lt_exclusive = 7 [(buf.validate.field).duration = { gt: { seconds: 200 }, lt: { seconds: 100 } }];
+  google.protobuf.Duration duration_gt_lte_exclusive = 8 [(buf.validate.field).duration = { gt: { seconds: 200 }, lte: { seconds: 100 } }];
+  google.protobuf.Duration duration_gte_lt_exclusive = 9 [(buf.validate.field).duration = { gte: { seconds: 200 }, lt: { seconds: 100 } }];
+  google.protobuf.Duration duration_gte_lte_exclusive = 10 [(buf.validate.field).duration = { gte: { seconds: 200 }, lte: { seconds: 100 } }];
+  google.protobuf.Duration duration_gt_lt = 11 [(buf.validate.field).duration = { gt: { seconds: 100 }, lt: { seconds: 200 } }];
+  google.protobuf.Duration duration_gte_lte = 12 [(buf.validate.field).duration = { gte: { seconds: 100 }, lte: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_gt = 13 [(buf.validate.field).timestamp = { gt: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_gte = 14 [(buf.validate.field).timestamp = { gte: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_lt = 15 [(buf.validate.field).timestamp = { lt: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_lte = 16 [(buf.validate.field).timestamp = { lte: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_gt_lte = 17 [(buf.validate.field).timestamp = { gt: { seconds: 100 }, lte: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_gte_lt = 18 [(buf.validate.field).timestamp = { gte: { seconds: 100 }, lt: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_gt_lt_exclusive = 19 [(buf.validate.field).timestamp = { gt: { seconds: 200 }, lt: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_gt_lte_exclusive = 20 [(buf.validate.field).timestamp = { gt: { seconds: 200 }, lte: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_gte_lt_exclusive = 21 [(buf.validate.field).timestamp = { gte: { seconds: 200 }, lt: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_gte_lte_exclusive = 22 [(buf.validate.field).timestamp = { gte: { seconds: 200 }, lte: { seconds: 100 } }];
+  google.protobuf.Timestamp timestamp_gt_lt = 23 [(buf.validate.field).timestamp = { gt: { seconds: 100 }, lt: { seconds: 200 } }];
+  google.protobuf.Timestamp timestamp_gte_lte = 24 [(buf.validate.field).timestamp = { gte: { seconds: 100 }, lte: { seconds: 200 } }];
 }

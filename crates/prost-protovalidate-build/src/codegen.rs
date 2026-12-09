@@ -14,7 +14,9 @@ use prost_reflect::{
 use quote::quote;
 use regex::Regex;
 
-use prost_protovalidate_types::{FieldRules, Ignore, MessageRules, field_rules};
+use prost_protovalidate_types::{
+    FieldRules, Ignore, MessageRules, field_rules, has_undefined_rule_data,
+};
 
 use crate::Error;
 use crate::message;
@@ -745,6 +747,26 @@ fn find_invalid_regex(rules: &FieldRules) -> Option<InvalidRegex> {
     find_invalid_regex_with_prefix(rules, "")
 }
 
+/// Whether the rules `extension_name` sets on `options` carry data this
+/// crate's `buf.validate` schema does not define (a rule field or an enum
+/// value from a newer `validate.proto`). Decoding into the typed rules drops
+/// such data silently, so the message is routed to the runtime validator,
+/// which reports it as a compilation error.
+fn has_undefined_rules(
+    options: &DynamicMessage,
+    extension_name: &str,
+    pool: &DescriptorPool,
+) -> bool {
+    pool.get_extension_by_name(extension_name)
+        .is_some_and(|extension| {
+            options.has_extension(&extension)
+                && options
+                    .get_extension(&extension)
+                    .as_message()
+                    .is_some_and(has_undefined_rule_data)
+        })
+}
+
 /// Generate validation code for a single field.
 fn generate_field_check(
     field: &FieldDescriptor,
@@ -1115,6 +1137,17 @@ impl<'a> CapabilityAnalyzer<'a> {
             return Ok(MessageCapability::NoRules);
         }
 
+        if has_undefined_rules(&msg.options(), "buf.validate.message", self.pool)
+            || msg
+                .oneofs()
+                .any(|oneof| has_undefined_rules(&oneof.options(), "buf.validate.oneof", self.pool))
+        {
+            return Ok(MessageCapability::RuntimeOnly(format!(
+                "{} has message or oneof rules this version of the generator does not define",
+                msg.full_name()
+            )));
+        }
+
         let msg_rules = resolve_message_constraints(msg, self.pool)?;
         if has_cel_message_rules(msg_rules.as_ref()) {
             return Ok(MessageCapability::RuntimeOnly(format!(
@@ -1185,6 +1218,14 @@ impl<'a> CapabilityAnalyzer<'a> {
                 if has_predefined_cel(&field, self.pool) {
                     return Ok(MessageCapability::RuntimeOnly(format!(
                         "{}.{} has predefined CEL rules",
+                        msg.full_name(),
+                        field.name()
+                    )));
+                }
+
+                if has_undefined_rules(&field.options(), "buf.validate.field", self.pool) {
+                    return Ok(MessageCapability::RuntimeOnly(format!(
+                        "{}.{} has rules this version of the generator does not define",
                         msg.full_name(),
                         field.name()
                     )));

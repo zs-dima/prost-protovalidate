@@ -17,6 +17,11 @@ pub enum Error {
     /// A runtime failure occurred while executing a dynamic rule (e.g. CEL).
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
+
+    /// The message needs more work to validate than a configured limit
+    /// allows. The same message always exceeds it.
+    #[error(transparent)]
+    LimitExceeded(#[from] LimitExceededError),
 }
 
 /// Returned when one or more validation rules are violated.
@@ -113,6 +118,16 @@ pub struct RuntimeError {
     pub cause: String,
 }
 
+/// Returned when validating a message exceeds a configured limit, such as
+/// `ValidatorOption::CelIterationLimit`. Unlike a [`RuntimeError`], the
+/// message causes it: the rule is sound, the message is too large for it.
+#[derive(Debug, thiserror::Error)]
+#[error("limit exceeded: {cause}")]
+pub struct LimitExceededError {
+    /// Which rule exceeded which limit.
+    pub cause: String,
+}
+
 /// Merge violations from a sub-evaluation into an accumulator.
 ///
 /// Returns `(should_continue, accumulated_error)`.
@@ -129,7 +144,9 @@ pub(crate) fn merge_violations(
     };
 
     match new_err {
-        Error::Compilation(_) | Error::Runtime(_) => (false, Some(new_err)),
+        Error::Compilation(_) | Error::Runtime(_) | Error::LimitExceeded(_) => {
+            (false, Some(new_err))
+        }
         Error::Validation(new_val) => {
             if fail_fast {
                 return (false, Some(Error::Validation(new_val)));
@@ -183,6 +200,14 @@ mod tests {
         let (cont, acc) = merge_violations(None, Err(runtime), false);
         assert!(!cont);
         assert!(matches!(acc, Some(Error::Runtime(_))));
+
+        // A limit error ends validation like the other non-validation errors.
+        let limit = Error::LimitExceeded(super::LimitExceededError {
+            cause: "limit".to_string(),
+        });
+        let (cont, acc) = merge_violations(Some(validation_error("foo")), Err(limit), false);
+        assert!(!cont);
+        assert!(matches!(acc, Some(Error::LimitExceeded(_))));
 
         let (cont, acc) = merge_violations(None, Err(validation_error("foo")), true);
         assert!(!cont);

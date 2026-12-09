@@ -153,6 +153,8 @@ fn scalar_probes(
                 r.greater_than.as_ref().map(|b| match b {
                     GreaterThan::Gt(v) | GreaterThan::Gte(v) => f64::from(*v),
                 }),
+                r.r#in.iter().copied().map(f64::from),
+                r.not_in.iter().copied().map(f64::from),
                 |v| {
                     #[allow(clippy::cast_possible_truncation)]
                     Value::F32(v as f32)
@@ -169,6 +171,8 @@ fn scalar_probes(
                 r.greater_than.as_ref().map(|b| match b {
                     GreaterThan::Gt(v) | GreaterThan::Gte(v) => *v,
                 }),
+                r.r#in.iter().copied(),
+                r.not_in.iter().copied(),
                 Value::F64,
             )
         }
@@ -251,6 +255,8 @@ fn float_probes(
     r#const: Option<f64>,
     lt_or_lte: Option<f64>,
     gt_or_gte: Option<f64>,
+    in_list: impl Iterator<Item = f64>,
+    not_in: impl Iterator<Item = f64>,
     to_value: impl Fn(f64) -> Value,
 ) -> Vec<(String, Value)> {
     let mut out = Vec::new();
@@ -258,6 +264,14 @@ fn float_probes(
         for v in [b.next_down(), b, b.next_up(), b - 1.0, b + 1.0] {
             out.push((format!("{v}"), to_value(v)));
         }
+    }
+    // The first member of each list: accepted by `in`, rejected by `not_in`.
+    for (label, v) in in_list
+        .take(1)
+        .map(|v| ("in", v))
+        .chain(not_in.take(1).map(|v| ("not_in", v)))
+    {
+        out.push((format!("{label}:{v}"), to_value(v)));
     }
     // Non-finite probes exercise NaN range semantics and the `finite` rule
     // regardless of which rules are present.
@@ -295,6 +309,8 @@ fn string_probes(r: &StringRules) -> Vec<(String, Value)> {
     if r.pattern.is_some() {
         push("pattern_probe_a".to_string(), "a".to_string());
         push("pattern_probe_upper".to_string(), "ABC".to_string());
+        push("pattern_probe_padded".to_string(), "  a  ".to_string());
+        push("pattern_probe_space".to_string(), " ".to_string());
     }
     if let Some(p) = &r.prefix {
         push("prefix_hit".to_string(), format!("{p}tail"));
@@ -333,6 +349,19 @@ fn string_probes(r: &StringRules) -> Vec<(String, Value)> {
             ("wk_uri", "https://example.com/p?q=1"),
             ("wk_uuid", "550e8400-e29b-41d4-a716-446655440000"),
             ("wk_ulid", "01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+            ("wk_header_name", "content-type"),
+            ("wk_header_name_comma", "foo,bar"),
+            ("wk_header_value_newline", "a\nb"),
+            ("wk_host_port", "example.com:8080"),
+            ("wk_host_port_v6", "[::1]:443"),
+            ("wk_ipv4_prefix", "192.168.0.0/24"),
+            ("wk_ipv4_prefixlen", "192.168.1.1/24"),
+            ("wk_ipv6_prefix", "2001:db8::/32"),
+            ("wk_ipv6_prefixlen", "2001:db8::1/64"),
+            ("wk_tuuid", "550e8400e29b41d4a716446655440000"),
+            ("wk_uri_ref", "./path?q=1"),
+            ("wk_fqn", "buf.validate.Message"),
+            ("wk_dot_fqn", ".buf.validate.Message"),
         ] {
             push(label.to_string(), probe.to_string());
         }
@@ -369,6 +398,8 @@ fn bytes_probes(r: &BytesRules) -> Vec<(String, Value)> {
         // Valid-UTF-8 only: non-UTF-8 + pattern is the pinned divergence.
         push("pattern_digits".to_string(), b"123".to_vec());
         push("pattern_alpha".to_string(), b"abc".to_vec());
+        push("pattern_padded".to_string(), b"  a  ".to_vec());
+        push("pattern_space".to_string(), b" ".to_vec());
     }
     if let Some(p) = &r.prefix {
         let mut hit = p.clone();
@@ -398,6 +429,7 @@ fn bytes_probes(r: &BytesRules) -> Vec<(String, Value)> {
     }
     if r.well_known.is_some() {
         push("wk_4bytes".to_string(), vec![127, 0, 0, 1]);
+        push("wk_16bytes".to_string(), vec![1; 16]);
         push("wk_junk".to_string(), b"xy".to_vec());
     }
     out

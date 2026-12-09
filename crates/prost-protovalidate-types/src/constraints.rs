@@ -7,7 +7,8 @@ use std::sync::LazyLock;
 
 use prost::Message;
 use prost_reflect::{
-    DynamicMessage, ExtensionDescriptor, FieldDescriptor, MessageDescriptor, OneofDescriptor,
+    DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind, MessageDescriptor, OneofDescriptor,
+    ReflectMessage, Value,
 };
 
 use crate::proto::{DESCRIPTOR_POOL, descriptor_pool_decode_error};
@@ -205,6 +206,18 @@ impl PredefinedConstraintsExt for FieldDescriptor {
     }
 }
 
+fn dynamic_extension_constraints(
+    options: &DynamicMessage,
+    extension_name: &'static str,
+    extension: &'static LazyLock<Option<ExtensionDescriptor>>,
+) -> Option<DynamicMessage> {
+    let extension = resolve_extension_descriptor(extension_name, extension).ok()?;
+    if !options.has_extension(extension) {
+        return None;
+    }
+    options.get_extension(extension).as_message().cloned()
+}
+
 /// Extension trait for extracting the `DynamicMessage` form of field constraints.
 /// This is useful for the runtime validator which needs to read rule fields dynamically.
 pub trait FieldConstraintsDynExt {
@@ -214,15 +227,7 @@ pub trait FieldConstraintsDynExt {
 
 impl FieldConstraintsDynExt for FieldDescriptor {
     fn field_constraints_dynamic(&self) -> Option<DynamicMessage> {
-        let options = self.options();
-        let Ok(extension) = resolve_extension_descriptor("buf.validate.field", &BUF_VALIDATE_FIELD)
-        else {
-            return None;
-        };
-        if !options.has_extension(extension) {
-            return None;
-        }
-        options.get_extension(extension).as_message().cloned()
+        dynamic_extension_constraints(&self.options(), "buf.validate.field", &BUF_VALIDATE_FIELD)
     }
 }
 
@@ -234,16 +239,67 @@ pub trait MessageConstraintsDynExt {
 
 impl MessageConstraintsDynExt for MessageDescriptor {
     fn message_constraints_dynamic(&self) -> Option<DynamicMessage> {
-        let options = self.options();
-        let Ok(extension) =
-            resolve_extension_descriptor("buf.validate.message", &BUF_VALIDATE_MESSAGE)
-        else {
-            return None;
-        };
-        if !options.has_extension(extension) {
-            return None;
-        }
-        options.get_extension(extension).as_message().cloned()
+        dynamic_extension_constraints(
+            &self.options(),
+            "buf.validate.message",
+            &BUF_VALIDATE_MESSAGE,
+        )
+    }
+}
+
+/// Extension trait for extracting the `DynamicMessage` form of oneof constraints.
+pub trait OneofConstraintsDynExt {
+    /// Returns the raw `DynamicMessage` for the `buf.validate.oneof` extension.
+    fn oneof_constraints_dynamic(&self) -> Option<DynamicMessage>;
+}
+
+impl OneofConstraintsDynExt for OneofDescriptor {
+    fn oneof_constraints_dynamic(&self) -> Option<DynamicMessage> {
+        dynamic_extension_constraints(&self.options(), "buf.validate.oneof", &BUF_VALIDATE_ONEOF)
+    }
+}
+
+/// Whether `rules` — the dynamic form of a `buf.validate` rules message, from
+/// any descriptor pool — carries data this crate's schema does not define: an
+/// unknown field, a field the vendored `validate.proto` lacks, or an enum
+/// number without a value in its enum. Typed decoding drops such data or
+/// keeps it as a bare number, so the rule would not be enforced.
+#[must_use]
+pub fn has_undefined_rule_data(rules: &DynamicMessage) -> bool {
+    if rules.unknown_fields().next().is_some() {
+        return true;
+    }
+    let schema = DESCRIPTOR_POOL.get_message_by_name(rules.descriptor().full_name());
+    rules.fields().any(|(field, value)| {
+        schema
+            .as_ref()
+            .is_some_and(|schema| schema.get_field(field.number()).is_none())
+            || value_has_undefined_data(value, &field.kind())
+    }) || rules
+        .extensions()
+        .any(|(extension, value)| value_has_undefined_data(value, &extension.kind()))
+}
+
+fn value_has_undefined_data(value: &Value, kind: &Kind) -> bool {
+    match value {
+        Value::Message(message) => has_undefined_rule_data(message),
+        Value::EnumNumber(number) => kind.as_enum().is_some_and(|declared| {
+            DESCRIPTOR_POOL
+                .get_enum_by_name(declared.full_name())
+                .unwrap_or_else(|| declared.clone())
+                .get_value(*number)
+                .is_none()
+        }),
+        Value::List(values) => values
+            .iter()
+            .any(|value| value_has_undefined_data(value, kind)),
+        Value::Map(entries) => kind.as_message().is_some_and(|entry| {
+            let value_kind = entry.map_entry_value_field().kind();
+            entries
+                .values()
+                .any(|value| value_has_undefined_data(value, &value_kind))
+        }),
+        _ => false,
     }
 }
 
@@ -283,5 +339,137 @@ mod tests {
             .expect("predefined extension should decode")
             .expect("predefined extension should be present");
         assert_eq!(rules.cel.len(), 1);
+    }
+
+    fn rules_descriptor(name: &str) -> MessageDescriptor {
+        DESCRIPTOR_POOL
+            .get_message_by_name(name)
+            .unwrap_or_else(|| panic!("`{name}` is in the descriptor pool"))
+    }
+
+    fn number(message: &str, field: &str) -> u32 {
+        rules_descriptor(message)
+            .get_field_by_name(field)
+            .unwrap_or_else(|| panic!("`{message}` has `{field}`"))
+            .number()
+    }
+
+    fn varint_field(number: u32, value: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::encode_key(number, prost::encoding::WireType::Varint, &mut out);
+        prost::encoding::encode_varint(value, &mut out);
+        out
+    }
+
+    fn message_field(number: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        prost::encoding::encode_key(number, prost::encoding::WireType::LengthDelimited, &mut out);
+        prost::encoding::encode_varint(body.len() as u64, &mut out);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn undefined(message: &str, encoded: &[u8]) -> bool {
+        let rules = DynamicMessage::decode(rules_descriptor(message), encoded)
+            .expect("rules message decodes");
+        has_undefined_rule_data(&rules)
+    }
+
+    const FIELD: &str = "buf.validate.FieldRules";
+    const STRING: &str = "buf.validate.StringRules";
+    /// A field number no rules message defines (below the extension range).
+    const UNDEFINED: u32 = 999;
+
+    #[test]
+    fn defined_rule_data_is_accepted() {
+        let string = message_field(
+            number(FIELD, "string"),
+            &varint_field(number(STRING, "min_len"), 1),
+        );
+        assert!(!undefined(FIELD, &string));
+        assert!(!undefined(FIELD, &varint_field(number(FIELD, "ignore"), 1)));
+        assert!(!undefined(
+            "buf.validate.OneofRules",
+            &varint_field(number("buf.validate.OneofRules", "required"), 1)
+        ));
+    }
+
+    #[test]
+    fn unknown_fields_are_undefined_at_any_depth() {
+        assert!(undefined(FIELD, &varint_field(UNDEFINED, 1)));
+        assert!(undefined(
+            FIELD,
+            &message_field(number(FIELD, "string"), &varint_field(UNDEFINED, 1))
+        ));
+        assert!(undefined(
+            "buf.validate.MessageRules",
+            &varint_field(UNDEFINED, 1)
+        ));
+        assert!(undefined(
+            "buf.validate.OneofRules",
+            &varint_field(UNDEFINED, 1)
+        ));
+    }
+
+    #[test]
+    fn enum_numbers_without_a_value_are_undefined() {
+        assert!(undefined(FIELD, &varint_field(number(FIELD, "ignore"), 99)));
+        let regex = varint_field(number(STRING, "well_known_regex"), 99);
+        assert!(undefined(
+            FIELD,
+            &message_field(number(FIELD, "string"), &regex)
+        ));
+
+        // repeated.items.ignore
+        let items = message_field(
+            number("buf.validate.RepeatedRules", "items"),
+            &varint_field(number(FIELD, "ignore"), 99),
+        );
+        assert!(undefined(
+            FIELD,
+            &message_field(number(FIELD, "repeated"), &items)
+        ));
+    }
+
+    /// Rules read through a pool whose `validate.proto` is newer than the
+    /// vendored one: the field is known there and undefined here.
+    #[test]
+    fn fields_of_a_newer_schema_are_undefined() {
+        use prost_reflect::prost_types::field_descriptor_proto::{Label, Type};
+        use prost_reflect::prost_types::{FieldDescriptorProto, FileDescriptorSet};
+        use prost_reflect::{DescriptorPool, Value};
+
+        let mut files: Vec<_> = DESCRIPTOR_POOL.file_descriptor_protos().cloned().collect();
+        let string_rules = files
+            .iter_mut()
+            .find(|file| file.name() == "buf/validate/validate.proto")
+            .and_then(|file| {
+                file.message_type
+                    .iter_mut()
+                    .find(|message| message.name() == "StringRules")
+            })
+            .expect("validate.proto defines StringRules");
+        string_rules.field.push(FieldDescriptorProto {
+            name: Some("newer_rule".to_string()),
+            number: Some(i32::try_from(UNDEFINED).expect("fits")),
+            label: Some(Label::Optional as i32),
+            r#type: Some(Type::Bool as i32),
+            ..Default::default()
+        });
+        let newer = DescriptorPool::from_file_descriptor_set(FileDescriptorSet { file: files })
+            .expect("modified schema builds");
+
+        let message = |name: &str| {
+            DynamicMessage::new(newer.get_message_by_name(name).expect("message exists"))
+        };
+        let mut string = message(STRING);
+        string.set_field_by_name("min_len", Value::U64(1));
+        let mut rules = message(FIELD);
+        rules.set_field_by_name("string", Value::Message(string.clone()));
+        assert!(!has_undefined_rule_data(&rules));
+
+        string.set_field_by_name("newer_rule", Value::Bool(true));
+        rules.set_field_by_name("string", Value::Message(string));
+        assert!(has_undefined_rule_data(&rules));
     }
 }

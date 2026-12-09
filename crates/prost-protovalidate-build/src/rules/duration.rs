@@ -66,6 +66,7 @@ pub(crate) fn generate(
             lt_tokens.as_ref(),
             &value_access,
             proto_name,
+            false,
         );
         let body = quote! { #(#range_checks)* };
         checks.push(backend.if_msg_field_set(&field, &bind, &body));

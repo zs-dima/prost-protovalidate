@@ -32,6 +32,9 @@ pub(crate) struct StringRuleEval {
     not_contains: Option<String>,
     r#in: HashSet<String>,
     not_in: HashSet<String>,
+    // Rendered once: the lists keep schema order, which the sets do not.
+    in_message: String,
+    not_in_message: String,
     strict: bool,
     well_known: Option<WellKnownStringRule>,
 }
@@ -90,6 +93,8 @@ impl StringRuleEval {
             not_contains: rules.not_contains.clone(),
             r#in: rules.r#in.iter().cloned().collect(),
             not_in: rules.not_in.iter().cloned().collect(),
+            in_message: meta::in_message(&rules.r#in),
+            not_in_message: meta::not_in_message(&rules.not_in),
             strict: rules.strict.unwrap_or(true),
             well_known,
         })
@@ -239,15 +244,13 @@ impl StringRuleEval {
         }
 
         if !self.r#in.is_empty() && !self.r#in.contains(s) {
-            let items: Vec<String> = self.r#in.iter().cloned().collect();
-            violations.push(Violation::new("", meta::IN_ID, meta::in_message(&items)));
+            violations.push(Violation::new("", meta::IN_ID, self.in_message.clone()));
         }
         if self.not_in.contains(s) {
-            let items: Vec<String> = self.not_in.iter().cloned().collect();
             violations.push(Violation::new(
                 "",
                 meta::NOT_IN_ID,
-                meta::not_in_message(&items),
+                self.not_in_message.clone(),
             ));
         }
 
@@ -347,16 +350,14 @@ fn check_well_known(s: &str, rule: WellKnownStringRule, strict: bool) -> Option<
             if valid {
                 return None;
             }
-            let rule_id = if s.is_empty() {
-                meta::HEADER_NAME_EMPTY_ID
+            let (rule_id, message) = if s.is_empty() {
+                (meta::HEADER_NAME_EMPTY_ID, meta::HEADER_NAME_EMPTY_MESSAGE)
             } else {
-                meta::HEADER_NAME_ID
+                (meta::HEADER_NAME_ID, meta::HEADER_NAME_MESSAGE)
             };
-            return Some(Violation::new_constraint(
-                "",
-                rule_id,
-                meta::WELL_KNOWN_REGEX_PATH,
-            ));
+            return Some(
+                Violation::new("", rule_id, message).with_rule_path(meta::WELL_KNOWN_REGEX_PATH),
+            );
         }
         WellKnownStringRule::HttpHeaderValue => {
             let valid = if strict {
@@ -367,22 +368,24 @@ fn check_well_known(s: &str, rule: WellKnownStringRule, strict: bool) -> Option<
             if valid {
                 return None;
             }
-            return Some(Violation::new_constraint(
-                "",
-                meta::HEADER_VALUE_ID,
-                meta::WELL_KNOWN_REGEX_PATH,
-            ));
+            return Some(
+                Violation::new("", meta::HEADER_VALUE_ID, meta::HEADER_VALUE_MESSAGE)
+                    .with_rule_path(meta::WELL_KNOWN_REGEX_PATH),
+            );
         }
         _ => {}
     }
 
     let name = well_known_name(rule);
-    if s.is_empty() {
-        return Some(Violation::new_constraint(
-            "",
-            meta::well_known_empty_id(name),
-            meta::well_known_id(name),
-        ));
+    if s.is_empty() && meta::well_known_has_empty_rule(name) {
+        return Some(
+            Violation::new(
+                "",
+                meta::well_known_empty_id(name),
+                meta::well_known_empty_message(name),
+            )
+            .with_rule_path(meta::well_known_id(name)),
+        );
     }
 
     let valid = match rule {
@@ -413,8 +416,11 @@ fn check_well_known(s: &str, rule: WellKnownStringRule, strict: bool) -> Option<
     if valid {
         None
     } else {
-        let id = meta::well_known_id(name);
-        Some(Violation::new_constraint("", id.clone(), id))
+        Some(Violation::new(
+            "",
+            meta::well_known_id(name),
+            meta::well_known_message(name),
+        ))
     }
 }
 
