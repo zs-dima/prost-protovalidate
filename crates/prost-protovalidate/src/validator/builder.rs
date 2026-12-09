@@ -235,6 +235,7 @@ impl Builder {
             "cel",
             CelViolationMode::Message,
             &StaticType::of_message(desc),
+            desc.parent_pool(),
         )?;
         if !programs.is_empty() {
             state.append(Box::new(CelMessageEval { programs }));
@@ -563,6 +564,7 @@ impl Builder {
             "cel",
             CelViolationMode::Field,
             &StaticType::of_field_value(fdesc, nested),
+            fdesc.parent_pool(),
         )?;
         if !programs.is_empty() {
             val_eval.push_rule(Box::new(CelFieldEval { programs }));
@@ -740,7 +742,7 @@ impl Builder {
             let mut compiled = compile_predefined_rule_programs(
                 &predefined.cel,
                 rule_type.name(),
-                &format!("[{}]", extension_desc.full_name()),
+                &extension_desc,
                 &rule_message,
                 None,
                 Some(extension_value),
@@ -1315,7 +1317,7 @@ fn decode_predefined_from_extension(
 fn compile_predefined_rule_programs(
     rules: &[prost_protovalidate_types::Rule],
     rule_type_name: &str,
-    rule_field_name: &str,
+    extension: &ExtensionDescriptor,
     rules_message: &DynamicMessage,
     rule_descriptor: Option<&FieldDescriptor>,
     rule_value: Option<&Value>,
@@ -1326,7 +1328,8 @@ fn compile_predefined_rule_programs(
         .map(|rule| {
             let expr = rule.expression.clone().ok_or_else(|| CompilationError {
                 cause: format!(
-                    "missing CEL expression in `{rule_type_name}.{rule_field_name}` predefined rule"
+                    "missing CEL expression in `{rule_type_name}.[{}]` predefined rule",
+                    extension.full_name()
                 ),
             })?;
             // The rule type name alone is the path prefix; the extension
@@ -1338,6 +1341,8 @@ fn compile_predefined_rule_programs(
                 rule_type_name.to_string(),
                 CelViolationMode::Field,
                 this,
+                // The file that declares the rule names its enums.
+                extension.parent_pool(),
             )?;
             program.rules_message = Some(rules_message.clone());
             program.rule_descriptor = rule_descriptor.cloned();

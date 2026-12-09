@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Message-level `cel` rules reported an empty message.
+- CEL rules could not name an enum value: `this.format != pkg.v1.Format.ZALANDO` failed with `Undeclared reference to 'pkg'`. A qualified enum value name (`pkg.Enum.VALUE`, nested enums included) is now its number in message, field and predefined rules, as in protovalidate-go. A name with a leading dot (`.pkg.Enum.VALUE`) is not resolved. Reported by [theoretick](https://github.com/theoretick) in [#15](https://github.com/zs-dima/prost-protovalidate/issues/15).
 - Generated validators accepted `string.host_and_port` values without a port.
 - Both engines rejected an empty string under `string.uri_ref`. The schema defines no such rule.
 - The generator skipped rules it does not know. Such a message now goes to the runtime validator, which reports them (a build error under `fail_on_runtime_only(true)`).

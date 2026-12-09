@@ -11,7 +11,9 @@ use cel::{
     Value as CelValue,
 };
 use chrono::{FixedOffset, Utc};
-use prost_reflect::{DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage,
+};
 use prost_types::Timestamp;
 
 use crate::config::ValidationConfig;
@@ -78,67 +80,104 @@ pub(crate) type PresencePaths = HashSet<Vec<String>>;
 /// reflecting messages, which is the safe choice.
 fn collect_has_paths(program: &Program, binding: &str) -> PresencePaths {
     let mut paths = PresencePaths::new();
-    walk_expr_for_has(program.expression(), binding, &mut paths);
+    for_each_expr(program.expression(), &mut |ided| match &ided.expr {
+        Expr::Select(s) if s.test => {
+            if let Some(path) = extract_select_path(&s.operand, &s.field, binding) {
+                paths.insert(path);
+            }
+        }
+        _ => {}
+    });
     paths
 }
 
-fn walk_expr_for_has(ided: &IdedExpr, binding: &str, paths: &mut PresencePaths) {
-    match &ided.expr {
-        Expr::Select(s) => {
-            walk_expr_for_has(&s.operand, binding, paths);
-            if s.test {
-                if let Some(path) = extract_select_path(&s.operand, &s.field, binding) {
-                    paths.insert(path);
-                }
-            }
+/// Enum values a rule names, by qualified name (`pkg.Enum.VALUE`), with
+/// their numbers. CEL defines such a name as an int constant.
+pub(crate) type EnumConstants = HashMap<String, i64>;
+
+/// The qualified names in `program` that `pool` defines as enum values. Any
+/// other name is left alone and fails as an undeclared reference when read.
+fn collect_enum_constants(program: &Program, pool: &DescriptorPool) -> EnumConstants {
+    let mut constants = EnumConstants::new();
+    for_each_expr(program.expression(), &mut |ided| {
+        let Some(name) = qualified_name(&ided.expr) else {
+            return;
+        };
+        let Some((enum_name, value_name)) = name.rsplit_once('.') else {
+            return;
+        };
+        let value = pool
+            .get_enum_by_name(enum_name)
+            .and_then(|enumeration| enumeration.get_value_by_name(value_name));
+        if let Some(value) = value {
+            constants.insert(name, i64::from(value.number()));
         }
+    });
+    constants
+}
+
+/// `a.b.c` for field selections on an identifier; `None` for any other
+/// expression, a presence test included.
+fn qualified_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Ident(name) => Some(name.clone()),
+        Expr::Select(select) if !select.test => {
+            let mut name = qualified_name(&select.operand.expr)?;
+            name.push('.');
+            name.push_str(&select.field);
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+/// Calls `visit` on `ided` and on every expression nested in it.
+fn for_each_expr<'a>(ided: &'a IdedExpr, visit: &mut impl FnMut(&'a IdedExpr)) {
+    visit(ided);
+    match &ided.expr {
+        Expr::Select(s) => for_each_expr(&s.operand, visit),
         Expr::Call(c) => {
             if let Some(target) = &c.target {
-                walk_expr_for_has(target, binding, paths);
+                for_each_expr(target, visit);
             }
             for arg in &c.args {
-                walk_expr_for_has(arg, binding, paths);
+                for_each_expr(arg, visit);
             }
         }
         Expr::Comprehension(c) => {
-            walk_expr_for_has(&c.iter_range, binding, paths);
-            walk_expr_for_has(&c.accu_init, binding, paths);
-            walk_expr_for_has(&c.loop_cond, binding, paths);
-            walk_expr_for_has(&c.loop_step, binding, paths);
-            walk_expr_for_has(&c.result, binding, paths);
+            for part in [
+                &c.iter_range,
+                &c.accu_init,
+                &c.loop_cond,
+                &c.loop_step,
+                &c.result,
+            ] {
+                for_each_expr(part, visit);
+            }
         }
         Expr::List(l) => {
             for el in &l.elements {
-                walk_expr_for_has(el, binding, paths);
+                for_each_expr(el, visit);
             }
         }
-        Expr::Map(m) => {
-            for entry in &m.entries {
-                match &entry.expr {
-                    EntryExpr::MapEntry(me) => {
-                        walk_expr_for_has(&me.key, binding, paths);
-                        walk_expr_for_has(&me.value, binding, paths);
-                    }
-                    EntryExpr::StructField(sf) => {
-                        walk_expr_for_has(&sf.value, binding, paths);
-                    }
-                }
-            }
-        }
-        Expr::Struct(s) => {
-            for entry in &s.entries {
-                match &entry.expr {
-                    EntryExpr::MapEntry(me) => {
-                        walk_expr_for_has(&me.key, binding, paths);
-                        walk_expr_for_has(&me.value, binding, paths);
-                    }
-                    EntryExpr::StructField(sf) => {
-                        walk_expr_for_has(&sf.value, binding, paths);
-                    }
-                }
-            }
-        }
+        Expr::Map(m) => for_each_entry_expr(m.entries.iter().map(|entry| &entry.expr), visit),
+        Expr::Struct(s) => for_each_entry_expr(s.entries.iter().map(|entry| &entry.expr), visit),
         Expr::Unspecified | Expr::Ident(_) | Expr::Literal(_) => {}
+    }
+}
+
+fn for_each_entry_expr<'a>(
+    entries: impl Iterator<Item = &'a EntryExpr>,
+    visit: &mut impl FnMut(&'a IdedExpr),
+) {
+    for entry in entries {
+        match entry {
+            EntryExpr::MapEntry(me) => {
+                for_each_expr(&me.key, visit);
+                for_each_expr(&me.value, visit);
+            }
+            EntryExpr::StructField(sf) => for_each_expr(&sf.value, visit),
+        }
     }
 }
 
@@ -218,11 +257,14 @@ pub(crate) struct CelRuleProgram {
     /// associated CEL context binding — saving one `SystemTime::now()`
     /// syscall per evaluation under the default configuration.
     pub references_now: bool,
+    /// Enum values the program names, bound as variables per evaluation.
+    pub enum_constants: EnumConstants,
 }
 
 impl CelRuleProgram {
     /// Compile `expression` in the validator environment and check it
     /// against the type of `this`. `rule_id` defaults to the expression.
+    /// Enum value names are resolved in `pool`.
     /// The fields only predefined rules carry (`rules_message`,
     /// `rule_descriptor`, `rule_value`, `extension_element`) start empty.
     pub(crate) fn compile(
@@ -232,6 +274,7 @@ impl CelRuleProgram {
         rule_path: String,
         violation_mode: CelViolationMode,
         this: &StaticType,
+        pool: &DescriptorPool,
     ) -> Result<Self, CompilationError> {
         // `Env::compile`, not `Program::compile`: the latter expands the
         // standard macros only and would miss those of an added library.
@@ -250,6 +293,7 @@ impl CelRuleProgram {
             rules_presence_paths: collect_has_paths(&program, "rules"),
             rule_presence_paths: collect_has_paths(&program, "rule"),
             references_now: program.references().has_variable("now"),
+            enum_constants: collect_enum_constants(&program, pool),
             expression,
             message,
             rule_path,
@@ -295,6 +339,11 @@ impl CelRuleProgram {
         // context, so its declarations are paid once, not per execution.
         let mut ctx = cfg.cel_context.new_inner_scope();
         ctx.add_variable_from_value("this", this);
+        // One variable per whole name: `cel` resolves the most specific name
+        // first, as cel-go does, so `rules.v1.Kind.A` is not a field of `rules`.
+        for (name, number) in &self.enum_constants {
+            ctx.add_variable_from_value(name.as_str(), CelValue::Int(*number));
+        }
 
         if self.references_now {
             let now = (cfg.now_fn)();
@@ -724,6 +773,7 @@ pub(crate) fn compile_programs(
     path_prefix: &str,
     mode: CelViolationMode,
     this: &StaticType,
+    pool: &DescriptorPool,
 ) -> Result<Vec<CelRuleProgram>, CompilationError> {
     let simple = simple_exprs.iter().enumerate().map(|(idx, expr)| {
         CelRuleProgram::compile(
@@ -733,6 +783,7 @@ pub(crate) fn compile_programs(
             format!("{path_prefix}_expression[{idx}]"),
             mode,
             this,
+            pool,
         )
     });
     let full = rules.iter().enumerate().map(|(idx, rule)| {
@@ -746,6 +797,7 @@ pub(crate) fn compile_programs(
             format!("{path_prefix}[{idx}]"),
             mode,
             this,
+            pool,
         )
     });
     simple.chain(full).collect()
@@ -1119,8 +1171,15 @@ mod tests {
 
     #[test]
     fn compile_programs_covers_empty_success_and_compile_failures() {
-        let empty = compile_programs(&[], &[], "cel", CelViolationMode::Field, &StaticType::Dyn)
-            .expect("empty compile should succeed");
+        let empty = compile_programs(
+            &[],
+            &[],
+            "cel",
+            CelViolationMode::Field,
+            &StaticType::Dyn,
+            &DescriptorPool::new(),
+        )
+        .expect("empty compile should succeed");
         assert!(empty.is_empty());
 
         let ok_rules = vec![
@@ -1141,6 +1200,7 @@ mod tests {
             "cel",
             CelViolationMode::Field,
             &StaticType::Dyn,
+            &DescriptorPool::new(),
         )
         .expect("valid CEL rules compile");
         assert_eq!(compiled.len(), 2);
@@ -1157,6 +1217,7 @@ mod tests {
                 "cel",
                 CelViolationMode::Field,
                 &StaticType::Dyn,
+                &DescriptorPool::new(),
             )
             .is_err()
         );
@@ -1173,6 +1234,7 @@ mod tests {
                 "cel",
                 CelViolationMode::Field,
                 &StaticType::Dyn,
+                &DescriptorPool::new(),
             )
             .is_err()
         );
@@ -1190,8 +1252,33 @@ mod tests {
             "cel[0]".to_string(),
             mode,
             &StaticType::Dyn,
+            &DescriptorPool::new(),
         )
         .expect("rule should compile")
+    }
+
+    /// A qualified enum value name is collected with its number. A name the
+    /// pool does not define, a presence test and a field path are not.
+    #[test]
+    fn enum_constants_are_the_enum_values_a_program_names() {
+        let program = DEFAULT_ENV
+            .compile(
+                "this.ignore == buf.validate.Ignore.IGNORE_ALWAYS \
+                 || this.ignore == buf.validate.Ignore.NOPE \
+                 || has(buf.validate.Ignore.IGNORE_IF_ZERO_VALUE) \
+                 || [buf.validate.KnownRegex.KNOWN_REGEX_HTTP_HEADER_VALUE].size() == 1",
+            )
+            .expect("expression parses");
+        assert_eq!(
+            collect_enum_constants(&program, &prost_protovalidate_types::DESCRIPTOR_POOL),
+            EnumConstants::from([
+                ("buf.validate.Ignore.IGNORE_ALWAYS".to_string(), 3),
+                (
+                    "buf.validate.KnownRegex.KNOWN_REGEX_HTTP_HEADER_VALUE".to_string(),
+                    2
+                ),
+            ])
+        );
     }
 
     /// `validate.proto`, `Rule.message`: a non-empty message wins over the
@@ -1266,6 +1353,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_constants: EnumConstants::new(),
         };
         let string_program = CelRuleProgram {
             rule_id: "bar".to_string(),
@@ -1282,6 +1370,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_constants: EnumConstants::new(),
         };
 
         let bool_violation = bool_program
@@ -1313,6 +1402,7 @@ mod tests {
             rules_presence_paths: no_presence(),
             rule_presence_paths: no_presence(),
             references_now: false,
+            enum_constants: EnumConstants::new(),
         };
         assert!(matches!(
             invalid_type_program.evaluate_value_with_this(&prost_reflect::Value::Bool(false), &cfg),

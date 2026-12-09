@@ -410,14 +410,15 @@ message EqualRangeBounds {
 
 // Infinite and NaN rule values. The generator cannot write them as float
 // literals. A NaN bound beside another bound leaves no range rule, as in
-// the schema's CEL.
+// the schema's CEL. Aggregate form only: protoc 3.21 (Ubuntu apt) rejects
+// `= inf`, `= -inf` and `= nan` on a scalar option.
 message NonFiniteRuleValues {
-  double lt_inf     = 1 [(buf.validate.field).double.lt = inf];
-  float  gt_neg_inf = 2 [(buf.validate.field).float.gt = -inf];
+  double lt_inf     = 1 [(buf.validate.field).double = { lt: inf }];
+  float  gt_neg_inf = 2 [(buf.validate.field).float = { gt: -inf }];
   double in_inf     = 3 [(buf.validate.field).double = { in: [inf, 1.5] }];
   float  not_in_inf = 4 [(buf.validate.field).float = { not_in: [-inf] }];
   float  nan_bound  = 5 [(buf.validate.field).float = { gt: nan, lt: 5 }];
-  double gt_nan     = 6 [(buf.validate.field).double.gt = nan];
+  double gt_nan     = 6 [(buf.validate.field).double = { gt: nan }];
 }
 
 // The messages below complete rule coverage: with them every rule field of
